@@ -51,10 +51,11 @@
 //!   the icon movie has (the key table's first slot first) is swapped into
 //!   entry [0], so the title keeps that one: the action's key: the mapping of the device in
 //!   use. With the pad, untouched.
-//!   With `LARP_FIRST_BINDING_KEYS` (on unless set off) the same for every
-//!   other caller of `0x50c420` (the title's readers of a held press, a
-//!   double press, a fired action), with the binding pressed now (state
-//!   4..=7 or fired) first, else the live key/mouse one.
+//!   With `LARP_FIRST_BINDING_KEYS` (on unless set off) the same for the
+//!   title's gameplay readers of `0x50c420` listed by their call's return
+//!   address (a held press, a press, a double press, a fired action), with
+//!   the binding pressed now (state 4..=7 or fired) first, else the live
+//!   key/mouse one; any other caller is left alone (named once in the log).
 //! - `0x1b4e3d0`: notes the action (`id`, `user`) for the thread.
 //! - `0x1b4e4a0`: decides the device in use; with the keyboard and mouse it
 //!   picks the action's key source: the item whose `param` is a
@@ -629,12 +630,57 @@ struct Armed {
 }
 
 /// `LARP_FIRST_BINDING_KEYS` (`larp_core::switch`; on unless set off): with
-/// the keyboard and mouse in use, EVERY caller of `0x50c420` (not only the
-/// icon lookups: the title's readers of a held press, a double press, a
-/// fired action) gets the action's active binding, else its live key/mouse
-/// binding, in entry [0], so those readers follow the key that drives it.
+/// the keyboard and mouse in use, the title's gameplay readers of `0x50c420`
+/// ([`GAMEPLAY_READERS`]: a held press, a press, a double press, a fired
+/// action) get the action's active binding, else its live key/mouse
+/// binding, in entry [0] ([`gameplay_pick`]), so they follow the key that
+/// drives it. Any other caller is left alone.
 static FIRST_BINDING_KEYS: LazyLock<bool> =
     LazyLock::new(|| larp_core::switch::tri("LARP_FIRST_BINDING_KEYS").unwrap_or(true));
+
+/// The title's gameplay readers of an action's binding: the return
+/// addresses (RVAs, build 1.0.2.1) of their `0x50c420` calls on the binding
+/// manager `[0xab778d0]`, each of which reads the binding it gets (its
+/// sequence state `+0x1c`, its fired bytes `+0x40`/`+0x41`) and lets it go.
+/// Read in the binary and seen in the logs; the other callers (the icon
+/// lookups, [`ICON_LOOKUPS`]; `0x12e18ed`/`0x199bece`, on another manager,
+/// and the menus' `0x22d692f`/`0x22d69e3`/`0x22dd3eb`) are not readers of a
+/// press.
+const GAMEPLAY_READERS: [(usize, &str); 7] = [
+    (0x0050_c3eb, "0x50c3c0 (the action not pressed: state 0..=3, not fired)"),
+    (0x0089_f812, "0x89f7a0 (a held press: state 5 or 6)"),
+    (0x0173_6fb2, "0x1736ef0 (a press: state 4..)"),
+    (0x018a_8018, "0x18a7fc0 (a double press / fired, first action)"),
+    (0x018a_8053, "0x18a7fc0 (a double press / fired, second action)"),
+    (0x018a_8088, "0x18a7fc0 (a double press / fired, third action)"),
+    (0x056c_5ccf, "0x56c5bb0 (a fired action: state 7 or fired)"),
+];
+
+/// The gameplay reader at `rva` ([`GAMEPLAY_READERS`]).
+fn gameplay_reader(rva: usize) -> Option<&'static str> {
+    GAMEPLAY_READERS.iter().find(|&&(at, _)| at == rva).map(|&(_, what)| what)
+}
+
+/// The callers of `0x50c420` neither an icon lookup nor a gameplay reader,
+/// each named once in the log (left alone).
+static UNKNOWN_CALLERS: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Default::default);
+
+/// What a gameplay reader gets in entry [0] of the action's bindings
+/// (`seen`, the title's order; `order`, the action's keys in the key
+/// table's order): the binding pressed now (with a key or mouse input
+/// first), else the live binding with a key or mouse input (the table's
+/// first slot first). `None`: leave the title's order. The flag: picked
+/// because pressed.
+fn gameplay_pick(seen: &[Option<BindingSeen>], order: Option<&[u32]>) -> (Option<usize>, bool) {
+    let first = |fits: &dyn Fn(&BindingSeen) -> bool| seen.iter().position(|b| b.as_ref().is_some_and(fits));
+    if let Some(at) = first(&|b| b.active() && !b.inputs.is_empty()).or_else(|| first(&|b| b.active())) {
+        return (Some(at), true);
+    }
+    let by_order = order.and_then(|wanted| {
+        wanted.iter().find_map(|&k| seen.iter().position(|b| b.as_ref().is_some_and(|b| b.live && b.inputs.contains(&k))))
+    });
+    (by_order.or_else(|| first(&|b| b.live && !b.inputs.is_empty())), false)
+}
 
 /// A binding's sequence states that mean it is being pressed now
 /// (`+0x1c`, with the "fired" byte): the active binding of [`FIRST_BINDING_KEYS`].
@@ -880,9 +926,18 @@ unsafe extern "C" fn first_binding_from(manager: usize, out: usize, key: usize, 
             let _timed = crate::memcheck::timed(crate::memcheck::Hook::PromptIcons);
             let rva = caller.wrapping_sub(base());
             let icon = ICON_LOOKUPS.iter().any(|&(at, _)| at == rva);
+            let reader = !icon && *FIRST_BINDING_KEYS && gameplay_reader(rva).is_some();
+            if !icon && !reader && *FIRST_BINDING_KEYS && keyboard_in_use()
+                && UNKNOWN_CALLERS.lock().unwrap_or_else(|e| e.into_inner()).insert(rva)
+            {
+                tracing::info!(
+                    caller = format_args!("{:#x}", PREFERRED + rva),
+                    "prompt icons: a caller of 0x50c420 that is neither an icon lookup nor a gameplay reader of the list: left alone (LARP_FIRST_BINDING_KEYS)"
+                );
+            }
             // The title's `{u16 id, u8 user}`, read as `0x50c420` reads it
             // (through `crate::memcheck`); read only.
-            let pair = if (icon || *FIRST_BINDING_KEYS) && key >= 0x1_0000 && keyboard_in_use() { read_pair(key) } else { None };
+            let pair = if (icon || reader) && key >= 0x1_0000 && keyboard_in_use() { read_pair(key) } else { None };
             if let Some((id, user)) = pair {
                 ARMED.with(|a| a.set(Some(Armed { id, user, caller: rva, icon })));
             }
@@ -1073,17 +1128,8 @@ unsafe fn put_key_binding_first(armed: Armed, key: usize, vector: usize) {
             });
             (picked, false)
         } else {
-            // Another caller ([`FIRST_BINDING_KEYS`]): the binding pressed
-            // now (with a key or mouse input first), else the live key/mouse
-            // binding, the key table's first slot first.
-            let active = first(&|b| b.active() && !b.inputs.is_empty()).or_else(|| first(&|b| b.active()));
-            match active {
-                Some(at) => (Some(at), true),
-                None => (
-                    by_order(&|b, k| b.live && b.inputs.contains(&k)).or_else(|| first(&|b| b.live && !b.inputs.is_empty())),
-                    false,
-                ),
-            }
+            // A gameplay reader ([`GAMEPLAY_READERS`]).
+            gameplay_pick(&seen, order.as_deref())
         };
         if let Some(at) = picked
             && at > 0
@@ -1595,6 +1641,55 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::is_key_or_mouse;
+    use super::{BindingSeen, gameplay_pick, gameplay_reader};
+
+    fn seen(live: bool, state: u32, fired: bool, inputs: &[u32]) -> Option<BindingSeen> {
+        Some(BindingSeen { live, state, fired, params: inputs.to_vec(), keys: inputs.to_vec(), inputs: inputs.to_vec() })
+    }
+
+    const PAD_A: u32 = 0x3000;
+    const KEY_E: u32 = 0x145;
+    const KEY_F: u32 = 0x146;
+
+    #[test]
+    fn a_pressed_or_fired_binding_goes_first() {
+        // The pad's binding first in the title's order; the key's held (5).
+        let held = [seen(true, 0, false, &[PAD_A]), seen(true, 5, false, &[KEY_E])];
+        assert_eq!(gameplay_pick(&held, None), (Some(1), true));
+        // Fired, whatever its state.
+        let fired = [seen(true, 0, false, &[PAD_A]), seen(true, 0, true, &[KEY_E])];
+        assert_eq!(gameplay_pick(&fired, None), (Some(1), true));
+        // Pressed bindings with a key first, before one without.
+        let both = [seen(true, 6, false, &[]), seen(true, 6, false, &[KEY_E])];
+        assert_eq!(gameplay_pick(&both, None), (Some(1), true));
+    }
+
+    #[test]
+    fn nothing_pressed_takes_the_live_key_binding() {
+        let idle = [seen(true, 0, false, &[PAD_A]), seen(false, 0, false, &[KEY_E]), seen(true, 0, false, &[KEY_F, KEY_E])];
+        // The key table's order: E first.
+        assert_eq!(gameplay_pick(&idle, Some(&[KEY_E, KEY_F])), (Some(2), false));
+        // No order known: the first live binding with an input.
+        assert_eq!(gameplay_pick(&idle, None), (Some(0), false));
+    }
+
+    #[test]
+    fn no_key_binding_leaves_the_titles_order() {
+        let none = [seen(false, 0, false, &[KEY_E]), None, seen(true, 0, false, &[])];
+        assert_eq!(gameplay_pick(&none, Some(&[KEY_E])), (None, false));
+        assert_eq!(gameplay_pick(&[], None), (None, false));
+    }
+
+    #[test]
+    fn only_the_listed_readers_are_gameplay_readers() {
+        assert!(gameplay_reader(0x0050_c3eb).is_some());
+        assert!(gameplay_reader(0x056c_5ccf).is_some());
+        // Seen in the logs, not readers of a press: left alone.
+        assert_eq!(gameplay_reader(0x0199_bece), None);
+        assert_eq!(gameplay_reader(0x012e_18ed), None);
+        // An icon lookup is not a gameplay reader.
+        assert_eq!(gameplay_reader(0x01b4_e405), None);
+    }
 
     /// The stick minigames' left stick is WASD in the default table (the
     /// two-stick lockpick and the `E6D44067` minigame), the order of a
