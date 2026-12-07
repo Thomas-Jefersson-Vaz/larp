@@ -17,7 +17,8 @@ compiled in with `include_str!`. Common rules:
 
 ## keymap_default.tsv: default keys (`keymap.rs`)
 
-One row per action, or stick direction, that has a default key. 16 positional columns:
+One row per action, or stick direction, of the title's player-facing actions, with or without a
+default key. 16 positional columns:
 
 | # | Column | Meaning |
 |---|---|---|
@@ -48,8 +49,9 @@ How the keys were chosen. Column 5 gives the rule, first match wins:
   active.
 - `free`: the first free key of a fixed pool.
 
-Only actions with a key are listed. The other actions get a key from the user's file or from the
-key page, which lists every action.
+A row without keys (origin `-`, or `mouse` for an action only the mouse drives) still names the
+action, so the user's file and the key page can give it one; it gets no mapping until then. Two
+front-end actions of the online service's menu are written by hash only.
 
 A real conflict is one key on two rows that are on at the same time and are not the same pad
 button. The test `default_table_has_no_real_conflict` keeps the table free of them, and
@@ -61,7 +63,7 @@ The author's measurements in test runs, with larp's context and action probes:
 
 - `keymap_contexts.tsv`: sets of contexts on at the same time (one sorted list per line);
 - `keymap_pairs.tsv`: pairs of actions that one key press fired in the same frame (`a < b`,
-  sorted). A pair is kept only when the own contexts alone do not show it.
+  sorted), every pair measured, also those the own contexts already show.
 
 The conflict rule uses both.
 
@@ -71,9 +73,9 @@ Columns: context hash; name (empty when not used); game group hash; (unused); ow
 (Actions + AllowedActions − DisallowedActions, children not included), in the order of the title's
 data.
 
-Only the contexts and actions the rules can match are listed: the actions of `keymap_default.tsv`
-and the cursor actions. A context left with none of them, outside the group `GameMenu`, reads as
-"no context" in every rule, so it is left out.
+Every context of the title's control data is listed (508 in build 1.0.2.1), with all its own
+actions. A few names are left empty (the online service's feed screens and one that is not a
+word); their hashes stay.
 
 ## keymap_ui_menu_contexts.tsv: UI menus that free the mouse (`inputrules::ui_menu_context`)
 

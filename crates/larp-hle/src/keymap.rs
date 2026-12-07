@@ -2165,10 +2165,9 @@ mod tests {
         assert!(stray.is_empty(), "{stray:?}");
     }
 
-    /// The measured sets name one context the context table leaves out
-    /// (`0x44B35E8F`: it owns none of the table's actions). No row of the
-    /// default table owns it either, so the conflict rule never meets it.
-    /// A new such context must be explained here.
+    /// The measured sets name only contexts of the context table (it holds
+    /// every context of the title's control data). A new one outside it
+    /// must be explained here.
     #[test]
     fn measured_sets_without_own_actions_are_inert() {
         let outside: Vec<u32> = {
@@ -2182,8 +2181,6 @@ mod tests {
             v.dedup();
             v
         };
-        assert_eq!(outside, [0x44b3_5e8f], "contexts of keymap_contexts.tsv outside keymap_context_actions.tsv");
-        let (bindings, _) = parse_default(DEFAULT_TSV);
-        assert!(bindings.iter().all(|b| !b.own_contexts.contains(&0x44b3_5e8f)));
+        assert_eq!(outside, Vec::<u32>::new(), "contexts of keymap_contexts.tsv outside keymap_context_actions.tsv");
     }
 }
