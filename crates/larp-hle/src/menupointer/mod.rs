@@ -93,6 +93,8 @@ pub mod ui;
 use ui::*;
 mod hover;
 use hover::*;
+mod screens;
+use screens::*;
 mod click;
 use click::*;
 
@@ -286,6 +288,8 @@ fn now_us() -> u64 {
 struct RootSeen {
     root: u64,
     last_tick_us: u64,
+    /// The mouse moves this root (without the focus) looked at last.
+    moves_seen: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -411,6 +415,7 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
     unsafe {
         let now = now_us();
         if !menu_shown() {
+            lock(&CACHE).clear();
             st.dimmed = 0;
             st.hovered = 0;
             return;
@@ -425,6 +430,7 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                 st.seen.push(RootSeen {
                     root,
                     last_tick_us: 0,
+                    moves_seen: MOVES.load(Ordering::Relaxed),
                 });
                 st.seen.len() - 1
             }
@@ -433,6 +439,19 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
             return;
         }
         st.seen[slot].last_tick_us = now;
+        // A screen without the focus (another list of the page, the map's side
+        // bar while its opened panel has it): its items from a scan at most every
+        // ~0.25 s, and only the mouse on one of them is looked at (a test run).
+        if is_nav(base, root)
+            // SAFETY: a validated nav.
+            && rd::<u8>(root + NAV_HAS_FOCUS) == 0
+        {
+            TICKS.fetch_add(1, Ordering::Relaxed);
+            note_tick_thread(thread);
+            // SAFETY: the caller's promise.
+            unfocused_look(base, st, root, slot);
+            return;
+        }
         // SAFETY: the caller's promise.
         let roots = roots(base, root);
         if roots.is_empty() {
@@ -452,7 +471,13 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
         // against; a screen that lost it (another tab, a hidden one) is dropped.
         // (A focused item that reads 0 -- e.g. while its focus visual is off -- keeps the screen.)
         let usable = has_focus && !r.items.is_empty();
+        note_root(root, usable, has_focus, r.focused, r.items.len(), now);
         if !usable {
+            return;
+        }
+        // Another screen with the focus in another input context won the input
+        // (`note_root`): this one's look does not hover or click.
+        if root_set_aside(root, now) {
             return;
         }
         // The focused item (the last one seen while it reads 0).
@@ -679,7 +704,8 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
             }
         }
         // Left click (noted by the window's thread), done here with the title's functions.
-        if CLICK_PENDING.swap(false, Ordering::Relaxed) {
+        let click_at = [f32::from_bits(CLICK_POS_X.load(Ordering::Relaxed)), f32::from_bits(CLICK_POS_Y.load(Ordering::Relaxed))];
+        if CLICK_PENDING.load(Ordering::Relaxed) && !click_on_unfocused(click_at) && CLICK_PENDING.swap(false, Ordering::Relaxed) {
             let pos = [f32::from_bits(CLICK_POS_X.load(Ordering::Relaxed)), f32::from_bits(CLICK_POS_Y.load(Ordering::Relaxed))];
             let p = ui_point(&r.canvas, pos);
             let item = p.and_then(|p| r.items.iter().find(|i| contains(&i.rect, p)).copied());
@@ -1028,6 +1054,9 @@ fn summary() {
         bad_behaviour_lists = BAD_BEHAVIOURS.swap(0, Ordering::Relaxed),
         native_focus = NATIVE_FOCUS.swap(0, Ordering::Relaxed),
         native_refused = NATIVE_REFUSED.swap(0, Ordering::Relaxed),
+        cross_refused_before_drop = CROSS_REFUSED_EARLY.swap(0, Ordering::Relaxed),
+        cross_focus_given_back = CROSS_GIVEN_BACK.swap(0, Ordering::Relaxed),
+        cross_other_context_skipped = CROSS_NOT_SAME_CONTEXT.swap(0, Ordering::Relaxed),
         branch_drops = BRANCH_DROPS.swap(0, Ordering::Relaxed),
         hover_latency_ms = %{
             let (p50, p95, n) = take_latency();
@@ -1407,11 +1436,18 @@ pub unsafe fn install(base: usize) {
             tracing::warn!("menu pointer: not build 1.0.2.1's code: no mouse on the menus' items");
             return;
         }
+        // The input context's vtable (its event handler in slot 4).
+        let ctx_ok = bytes_match(base, CTX_VTABLE + CTX_HANDLER_SLOT * 8, &((base + CTX_HANDLER) as u64).to_le_bytes());
+        CTX_OK.store(ctx_ok, Ordering::Relaxed);
         let focus_sync_ok = bytes_match(base, FOCUS_SYNC, &FOCUS_SYNC_CODE);
         FOCUS_SYNC_OK.store(focus_sync_ok, Ordering::Relaxed);
         tracing::info!(
             ok = focus_sync_ok,
             "menu pointer: after a native focus (0x232ed00) the nav's focus state is synced (0x57ceda0, as the D-pad's step: FocusLinearIndex and its bindings)"
+        );
+        tracing::info!(
+            ok = ctx_ok,
+            "menu pointer: input contexts known (screen + 0x1f8, vtable 0x14619e180): two focused screens of different contexts get one input"
         );
         // Each slot holds build 1.0.2.1's function, or the UI probe's thunk of it.
         let slot_now = |slot: usize| -> usize {
