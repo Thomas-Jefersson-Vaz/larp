@@ -266,6 +266,27 @@ fn is_pad_input(last: u32) -> bool {
     (last >> 8) & 0xf000 == PAD_FIRST
 }
 
+/// Whether the mouse was the title's (cursor events sent) at the last update.
+static CURSOR_OURS: AtomicBool = AtomicBool::new(false);
+static CURSOR_SYNC_LINES: AtomicU64 = AtomicU64::new(0);
+std::thread_local! {
+    /// Set while this thread sends cursor events that only sync the stored value.
+    static CURSOR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The cursor events being sent now only sync the device's stored value
+/// (`crate::lastinput` does not count them as input).
+pub(crate) fn cursor_sync_now() -> bool {
+    CURSOR_SYNC.with(std::cell::Cell::get)
+}
+
+/// The update where the mouse becomes the title's again (it was not at the
+/// last one): its cursor events are a sync, not a move.
+fn cursor_only_synced(was_ours: bool, ours_now: bool) -> bool {
+    !was_ours && ours_now
+}
+
+
 /// Raw mouse motion (`WM_INPUT`, while the mouse is captured) for
 /// `MOUSE_X/Y` (`LARP_NATIVE_KBM_MOUSE` only).
 static MOTION_X: AtomicI32 = AtomicI32::new(0);
@@ -1525,9 +1546,25 @@ unsafe extern "C" fn kbm_update_hook(device: usize, arg: usize) {
         // SAFETY: the title's sender with the device's own stored value.
         unsafe { value_event(device, device + stored, param, &flags, v) };
     };
-    if mouse.why_not.is_none() {
+    let ours = mouse.why_not.is_none();
+    let sync = cursor_only_synced(CURSOR_OURS.swap(ours, Ordering::Relaxed), ours);
+    if ours {
+        // On the update the mouse becomes the title's again (let go for a
+        // menu, the focus back), the cursor events only bring the device's
+        // stored value to where the cursor is (the capture's centring moved
+        // it, not the user): `crate::lastinput` leaves them out.
+        CURSOR_SYNC.with(|s| s.set(sync));
         value(STORED_CURSOR_X, CURSOR_X, mouse.position[0]);
         value(STORED_CURSOR_Y, CURSOR_Y, mouse.position[1]);
+        CURSOR_SYNC.with(|s| s.set(false));
+        if sync && CURSOR_SYNC_LINES.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::info!(
+                x = mouse.position[0],
+                y = mouse.position[1],
+                frame = larp_gpu::frame::current(),
+                "native kbm: cursor synced without a device change (the mouse was just let go or the focus came back: not a move of the user's)"
+            );
+        }
     }
     if !crate::mouselook::active() {
         // With `LARP_NATIVE_MOUSE_LOOK` the tick sends `MOUSE_X/Y` once per
@@ -1775,7 +1812,17 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{flight_step, is_pad_input, raw_residual, return_ms_from};
+    use super::{cursor_only_synced, flight_step, is_pad_input, raw_residual, return_ms_from};
+
+    /// Only the update where the mouse becomes the title's again syncs the
+    /// cursor without counting it as input; the next ones are moves.
+    #[test]
+    fn the_cursor_is_only_synced_when_the_mouse_is_let_go() {
+        assert!(cursor_only_synced(false, true));
+        assert!(!cursor_only_synced(true, true));
+        assert!(!cursor_only_synced(true, false));
+        assert!(!cursor_only_synced(false, false));
+    }
 
     /// A pad source is `0x3000..0x3fff`; keys, the mouse, the cursor and
     /// the title's "none" are not.

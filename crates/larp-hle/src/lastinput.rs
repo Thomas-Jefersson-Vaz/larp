@@ -36,6 +36,10 @@
 //!   the device's own mouse, the camera's mouse branch), or a host pad
 //!   pressed something in the last 0.3 s (`gameinput::host_pad_recent`).
 //!   The pad stays attached (the player's identity), nothing else changes.
+//! - The cursor events `crate::nativekbm` sends on the update the mouse is
+//!   let go are not input (07/12, `play-v123-sessao1314`: the capture's
+//!   centring moved the cursor, not the user; `nativekbm::cursor_sync_now`,
+//!   [`mouse_gate`]).
 //! - No host pad at start (XInput or PlayStation): once the keyboard+mouse
 //!   device is attached, `[0x9ab14c0]` is set to it (`{CURSOR_X << 8 |
 //!   device}`) while it still holds the title's "none": the game starts on
@@ -156,6 +160,24 @@ fn real(param: u32, flags: u32, value: f32) -> Option<&'static str> {
     }
 }
 
+static SYNCS_IGNORED: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MouseGate {
+    /// A real input as before.
+    Pass,
+    /// A cursor event of `crate::nativekbm`'s sync (the mouse just let go): not input.
+    CursorSync,
+}
+
+/// The mouse's share of the decision: `syncing` = `nativekbm::cursor_sync_now`.
+fn mouse_gate(param: u32, syncing: bool) -> MouseGate {
+    match param {
+        0x2000 | 0x2001 if syncing => MouseGate::CursorSync,
+        _ => MouseGate::Pass,
+    }
+}
+
 fn write(value: u32, why: &'static str) {
     // SAFETY: the title's own `u32` (its initialiser and its reader compared
     // at install); a plain aligned store, as the PC build's update made.
@@ -169,6 +191,7 @@ fn write(value: u32, why: &'static str) {
             why,
             in_use_before = format_args!("{:#010x}", read_u32(IN_USE)),
             echoes_ignored = ECHOES.load(Ordering::Relaxed),
+            cursor_syncs_ignored = SYNCS_IGNORED.load(Ordering::Relaxed),
             frame = larp_gpu::frame::current(),
             "last input: the title's device in use follows real input ([0x9ab14c0] -> [0xab7b114] next update)"
         );
@@ -227,6 +250,13 @@ unsafe extern "C" fn listener_hook(mapper: usize, event: *const u32) {
     };
     if !listed(source & 0xff) || read_u32(LAST_INPUT) == source {
         return;
+    }
+    match mouse_gate(param, crate::nativekbm::cursor_sync_now()) {
+        MouseGate::Pass => {}
+        MouseGate::CursorSync => {
+            SYNCS_IGNORED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     }
     if kind == "pad" && stand_in_echoes() && !crate::modules::gameinput::host_pad_recent() {
         ECHOES.fetch_add(1, Ordering::Relaxed);
@@ -298,7 +328,17 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::real;
+    use super::{MouseGate, mouse_gate, real};
+
+    /// The cursor events of a sync are not input; nothing else changes.
+    #[test]
+    fn the_mouse_gate_leaves_out_the_cursor_sync_only() {
+        assert_eq!(mouse_gate(0x2000, true), MouseGate::CursorSync);
+        assert_eq!(mouse_gate(0x2001, true), MouseGate::CursorSync);
+        assert_eq!(mouse_gate(0x2000, false), MouseGate::Pass);
+        assert_eq!(mouse_gate(0x100a, true), MouseGate::Pass);
+        assert_eq!(mouse_gate(0x0d, true), MouseGate::Pass);
+    }
 
     #[test]
     fn presses_moves_and_sticks_past_half_way_are_real_input() {
