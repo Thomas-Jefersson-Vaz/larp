@@ -255,6 +255,16 @@ pub(crate) fn keyboard_mouse_in_use() -> bool {
     kbm != 0xff && read_u32(LAST_INPUT_FRAME) & 0xff == kbm
 }
 
+/// The title's device in use (`[0xab7b114]`) is a pad: its last input is a
+/// `PAD_*` source (`crate::menucursor` hides the cursor then).
+pub(crate) fn pad_in_use() -> bool {
+    base() != 0 && is_pad_input(read_u32(LAST_INPUT_FRAME))
+}
+
+/// `{param << 8 | device}` names a `PAD_*` source (`0x3000..0x3fff`).
+fn is_pad_input(last: u32) -> bool {
+    (last >> 8) & 0xf000 == PAD_FIRST
+}
 
 /// Raw mouse motion (`WM_INPUT`, while the mouse is captured) for
 /// `MOUSE_X/Y` (`LARP_NATIVE_KBM_MOUSE` only).
@@ -1765,7 +1775,19 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{flight_step, raw_residual, return_ms_from};
+    use super::{flight_step, is_pad_input, raw_residual, return_ms_from};
+
+    /// A pad source is `0x3000..0x3fff`; keys, the mouse, the cursor and
+    /// the title's "none" are not.
+    #[test]
+    fn pad_inputs_are_the_pad_sources() {
+        assert!(is_pad_input(0x0030_0201));
+        assert!(is_pad_input(0x0030_1301));
+        assert!(!is_pad_input(0x0000_0d00));
+        assert!(!is_pad_input(0x0010_0a00));
+        assert!(!is_pad_input(0x0020_0000));
+        assert!(!is_pad_input(0x00f0_00ff));
+    }
 
     /// The idle recenter: a linear ramp from where the stick was to exactly
     /// 0 (half way at half the ramp), at once with a ramp of 0, and the
