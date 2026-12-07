@@ -577,6 +577,9 @@ fn menu_summary(now: u64) {
 /// let-go mouse is the cursor's, not a "capture the mouse" click
 /// (`gameinput::mouse`).
 pub(crate) fn wants_clicks() -> bool {
+    if crate::menupointer::wants_clicks() {
+        return true;
+    }
     if input_state::menu_mappings_live() && crate::contextprobe::cursor_context_active() {
         static LOGGED: AtomicBool = AtomicBool::new(false);
         if !LOGGED.swap(true, Ordering::Relaxed) {

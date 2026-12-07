@@ -24,6 +24,8 @@
 //!   item stayed lit: the visual is read elsewhere; the dumps log the focus
 //!   behaviour's bytes per item (the PC build of the same UI: `uiScreenFocusableBehavior +0x20` bit
 //!   `0x100` = hover) to find it.
+//! - left click on an item: focused natively; accepting it: no native path
+//!   found yet (nothing pressed, logged); right click (back): same.
 //! - per frame: the looks run in the UI's per-frame update (`0x31f560`,
 //!   after its queue drain `0x31f670`: owner thread, data store locked);
 //!   hover = `Widget::SetHovered` (`0x2a2fb80`) on the item under the mouse,
@@ -91,6 +93,8 @@ pub mod ui;
 use ui::*;
 mod hover;
 use hover::*;
+mod click;
+use click::*;
 
 const PREFERRED: usize = 0x1_4000_0000;
 
@@ -132,6 +136,11 @@ const FOCUS_TYPE_READ: usize = 0x00c8_0c20;
 const FOCUS_TYPE_READ_CODE: [u8; 9] = [0x8b, 0x05, 0x7a, 0x9e, 0xbd, 0x05, 0x89, 0x01, 0xc3];
 const BEHAVIOUR_FIND: usize = 0x00c8_0c30;
 const BEHAVIOUR_FIND_CODE: [u8; 9] = [0x48, 0x83, 0xec, 0x28, 0x48, 0x85, 0xc9, 0x74, 0x11];
+/// `uiScreenHotkeyBehavior` (the tab bars' LB/RB are candidates): its
+/// vtable, slots 0..2 and the slots noted (0 destructor, 8 event handler).
+const HOTKEY_VTABLE: usize = 0x061b_ea00;
+const HOTKEY_FIRST: [usize; 3] = [0x0232_cec0, 0x022f_9850, 0x0067_f210];
+const HOTKEY_SLOTS: [(usize, usize); 2] = [(0, 0x0232_cec0), (8, 0x00f2_c1d0)];
 /// The UI's per-frame update (`0x31f560`, the game skeleton's entry of hash
 /// `0x2a907de0`): takes the UI owner object `[0x149e24e10]` for its thread,
 /// locks the UI data store `[0x149e24da8]` and drains the UI message queue
@@ -154,6 +163,7 @@ const TAB_TYPE_READ: usize = 0x0232_a000;
 const TAB_TYPE_READ_CODE: [u8; 9] = [0x8b, 0x05, 0xfa, 0xef, 0x53, 0x04, 0x89, 0x01, 0xc3];
 const RANGED_TYPE_READ: usize = 0x0233_67c0;
 const RANGED_TYPE_READ_CODE: [u8; 9] = [0x8b, 0x05, 0x92, 0x0e, 0x53, 0x04, 0x89, 0x01, 0xc3];
+const RANGED_TYPE_ID: usize = 0x0686_7658;
 /// The ranged value behaviour (`0x1461b89a0`): one step `0x2336470(this, dir)`
 /// (slot 29), a normalized position `0x2336600(this, t: f32)` (slot 30).
 const RANGED_STEP: usize = 0x0233_6470;
@@ -198,6 +208,7 @@ const WIDGET_TYPE_READ: usize = 0x0066_a3d0;
 const WIDGET_TYPE_READ_CODE: [u8; 9] = [0x8b, 0x05, 0x12, 0xa7, 0x30, 0x06, 0x89, 0x01, 0xc3];
 /// The widget base class's IsA (slot 3 of `0x146310470`, its vtable).
 const WIDGET_ISA: usize = 0x02a2_c600;
+const HOTKEY_BYTES: u64 = 0xa8;
 /// The Settings screen's tab bar is not a `uiScreenTabControlBehavior`: it
 /// is a widget, `rage__fwuiTabHeaderControl` (`COR_TabHeaderControl` in
 /// `SCRN_SettingsMenu`, vtable `0x1463149a0`, 0x350 bytes; type id
@@ -293,6 +304,9 @@ struct State {
     last_focus: u64,
     /// The item the cursor stands for (changes on real moves only).
     pointer: u64,
+    /// A bar being dragged: (item, ranged behaviour, bar rect), last position.
+    drag: Option<(u64, u64, [f32; 4])>,
+    drag_t: f32,
     moves_seen: u64,
     cursor_logged: (u64, u64, u64, u64),
 }
@@ -307,6 +321,8 @@ impl State {
             hovered: 0,
             last_focus: 0,
             pointer: 0,
+            drag: None,
+            drag_t: -1.0,
             moves_seen: 0,
             cursor_logged: (0, 0, 0, 0),
         }
@@ -487,6 +503,7 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                 st.hovered = 0;
                 st.pointer = 0;
                 st.dimmed = 0;
+                st.drag = None;
             }
             return;
         }
@@ -659,6 +676,150 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                     thread,
                     "menu pointer: cursor (item indexes; lit_* = every item read back on; *_fixed = turned off by us this frame)"
                 );
+            }
+        }
+        // Left click (noted by the window's thread), done here with the title's functions.
+        if CLICK_PENDING.swap(false, Ordering::Relaxed) {
+            let pos = [f32::from_bits(CLICK_POS_X.load(Ordering::Relaxed)), f32::from_bits(CLICK_POS_Y.load(Ordering::Relaxed))];
+            let p = ui_point(&r.canvas, pos);
+            let item = p.and_then(|p| r.items.iter().find(|i| contains(&i.rect, p)).copied());
+            static LINES: AtomicU32 = AtomicU32::new(0);
+            let log = LINES.fetch_add(1, Ordering::Relaxed) < 40;
+            if let Some(item) = item {
+                let x = p.map_or(0.0, |p| p[0]);
+                let y = p.map_or(0.0, |p| p[1]);
+                // SAFETY: the owner thread; a live item.
+                let ranged = behaviour_of(base, item.widget, RANGED_TYPE_ID);
+                // SAFETY: as above.
+                let (left, right, bar) = controls_of(base, &item);
+                let in_rect = |r: Option<[f32; 4]>| r.is_some_and(|r| contains(&r, [x, y]) || (x >= r[0] && x < r[0] + r[2]));
+                let arrow: Option<i8> = if in_rect(left) {
+                    Some(-1)
+                } else if in_rect(right) {
+                    Some(1)
+                } else {
+                    None
+                };
+                let on_bar = ranged != 0 && in_rect(bar);
+                if arrow.is_some() || on_bar {
+                    if r.focused != item.widget {
+                        // SAFETY: the owner thread.
+                        focus_native(base, st, r, &item, "click");
+                    }
+                    let (how, result) = if let Some(dir) = arrow {
+                        // SAFETY: as above: the item's adjustable handler, its left/right message.
+                        match adjust(base, item.widget, dir) {
+                            Some((_, res)) => (if dir < 0 { "arrow -1 (the adjustable's own handler, 0x2332a60)" } else { "arrow +1 (the adjustable's own handler, 0x2332a60)" }, res),
+                            None => ("arrow: no adjustable handler on the item", 0),
+                        }
+                    } else {
+                        let b = bar.unwrap_or(item.rect);
+                        let t = ((x - b[0]) / b[2]).clamp(0.0, 1.0);
+                        type SetFn = unsafe extern "C" fn(u64, f32);
+                        // SAFETY: as above: the ranged behaviour of a live item.
+                        std::mem::transmute::<usize, SetFn>(base + RANGED_SET)(ranged, t);
+                        st.drag = Some((item.widget, ranged, b));
+                        ("bar position (0x2336600); held = drag", 1)
+                    };
+                    VALUE_CHANGES.fetch_add(1, Ordering::Relaxed);
+                    if log {
+                        tracing::info!(
+                            item = format_args!("{:#x}", item.widget),
+                            how,
+                            result,
+                            left = ?left,
+                            right = ?right,
+                            bar = ?bar,
+                            "menu pointer: click on a value control (its real rect)"
+                        );
+                    }
+                } else {
+                    if r.focused != item.widget {
+                        // SAFETY: the owner thread.
+                        focus_native(base, st, r, &item, "click");
+                    }
+                    // The accept: the item's selectable gets the message its own
+                    // handler waits for (`+0x98`), as from the pad's A: it sends its
+                    // configured message (`+0xa0`) and activates with flags 8.
+                    // SAFETY: as above.
+                    let (sel, sel_kind) = selectable_of(base, item.widget);
+                    // SAFETY: checked reads.
+                    let sel_message = if sel != 0 { rd::<u32>(sel + 0x98) } else { 0 };
+                    // SAFETY: as above; the selectable's handler, if known.
+                    let handed = if sel != 0 { hand_message(base, sel, rd::<u32>(sel + 0x98), 0) } else { None };
+                    // No selectable on the item: the pad's A goes to the screen's
+                    // hotkey that waits for Accept (ui-trace-completo trecho 12,
+                    // q33408: `ForwardTransitionHotkey` on `SUB_GridInfo`,
+                    // result 2, opens the Progress grid's category).
+                    let screen_accept = if sel == 0 {
+                        // SAFETY: the owner thread; checked reads, a validated hotkey's own handler.
+                        screen_accept_hotkey(base, item.widget).map(|h| {
+                            let r = hand_message(base, h, type_id_at(ACCEPT_TYPE_ID), 0);
+                            (h, r)
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some((h, r)) = screen_accept {
+                        static SLINES: AtomicU32 = AtomicU32::new(0);
+                        if SLINES.fetch_add(1, Ordering::Relaxed) < 40 {
+                            // SAFETY: a checked read inside a validated hotkey.
+                            let name = rd::<u32>(h + HOTKEY_NAME);
+                            tracing::info!(
+                                item = format_args!("{:#x}", item.widget),
+                                index = item.index,
+                                hotkey = format_args!("{h:#x}"),
+                                hotkey_name = format_args!("{name:08x}"),
+                                handled = ?r,
+                                "menu pointer: click on an item without a selectable: Accept to the screen's hotkey that waits for it (its own handler, slot 21), as the pad's A"
+                            );
+                        }
+                    }
+                    let fallback = if (handed.is_none() || handed == Some(0)) && !screen_accept.is_some_and(|(_, r)| r == Some(2)) {
+                        // SAFETY: as above.
+                        Some(accept_with(base, item.widget, 8))
+                    } else {
+                        None
+                    };
+                    ACCEPTED.fetch_add(1, Ordering::Relaxed);
+                    if log {
+                        tracing::info!(
+                            item = format_args!("{:#x}", item.widget),
+                            index = item.index,
+                            behaviour = format_args!("{sel:#x}"),
+                            behaviour_kind = sel_kind,
+                            message = format_args!("{sel_message:#x}"),
+                            handled = ?handed,
+                            fallback_activation = ?fallback.map(|f| (f.2, f.3)),
+                            "menu pointer: click on an item: accepted by its own handler (the pad A's message, slot 21)"
+                        );
+                    }
+                }
+            } else {
+                OUTSIDE.fetch_add(1, Ordering::Relaxed);
+                if log {
+                    tracing::info!(x = pos[0], y = pos[1], ui_point = ?p, "menu pointer: click outside the items and tabs: nothing done");
+                }
+            }
+        }
+        // Drag: the button held after a click on a bar sets the value by position each frame.
+        if let Some((widget, ranged, bar)) = st.drag {
+            // The ranged behaviour is asked for again each frame (still that item's).
+            if !BUTTON_HELD.load(Ordering::Relaxed)
+                || !r.items.iter().any(|i| i.widget == widget)
+                // SAFETY: the owner thread; checked reads.
+                || behaviour_of(base, widget, RANGED_TYPE_ID) != ranged
+            {
+                st.drag = None;
+            } else if let Some(p) = ui_point(&r.canvas, pos) {
+                let t = ((p[0] - bar[0]) / bar[2]).clamp(0.0, 1.0);
+                if (t - st.drag_t).abs() > 1e-4 {
+                    st.drag_t = t;
+                    type SetFn = unsafe extern "C" fn(u64, f32);
+                    // SAFETY: the owner thread; the ranged behaviour of a live item.
+                    std::mem::transmute::<usize, SetFn>(base + RANGED_SET)(ranged, t);
+                    VALUE_CHANGES.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -873,8 +1034,41 @@ fn summary() {
             format!("p50={p50} p95={p95} n={n}")
         },
         highlight_off = DIMS.swap(0, Ordering::Relaxed),
+        accepted = ACCEPTED.swap(0, Ordering::Relaxed),
+        value_changes = VALUE_CHANGES.swap(0, Ordering::Relaxed),
+        clicks_outside = OUTSIDE.swap(0, Ordering::Relaxed),
         "menu pointer: the last ~5 s"
     );
+}
+
+/// Live `uiScreenHotkeyBehavior`s (the tabs' LB/RB are candidates), noted
+/// by their event handler; logged with their widget's rect in the dumps.
+static HOT_LIVE: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+static HOT_SEEN: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+
+unsafe extern "C" fn on_hotkey(id: u32, this: u64) {
+    let now = now_us();
+    if id == 0 {
+        for cell in &HOT_LIVE {
+            let _ = cell.compare_exchange(this, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+        return;
+    }
+    let mut free = None;
+    for (i, cell) in HOT_LIVE.iter().enumerate() {
+        let v = cell.load(Ordering::Relaxed);
+        if v == this {
+            HOT_SEEN[i].store(now, Ordering::Relaxed);
+            return;
+        }
+        if free.is_none() && (v == 0 || now.saturating_sub(HOT_SEEN[i].load(Ordering::Relaxed)) > 3_000_000) {
+            free = Some(i);
+        }
+    }
+    if let Some(i) = free {
+        HOT_SEEN[i].store(now, Ordering::Relaxed);
+        HOT_LIVE[i].store(this, Ordering::Release);
+    }
 }
 
 fn remember(nav: u64, now: u64) {
@@ -973,6 +1167,11 @@ unsafe extern "C" fn on_nav(id: u32, this: u64) {
 // functions.
 // ---------------------------------------------------------------------------
 
+/// A left click on the let-go mouse is the menu's (not "capture the mouse").
+pub(crate) fn wants_clicks() -> bool {
+    menu_on()
+}
+
 fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
     // SAFETY: every address here is the title objects this look found (the caller's promise) or
     // read out of it through the checked `rd`, on the UI's owner thread (the title's own call or
@@ -989,13 +1188,15 @@ fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
 }
 
 /// The window's mouse messages (its thread). The title still gets them.
-pub(crate) fn on_message(hwnd: HWND, message: u32, _wparam: usize, lparam: isize) {
+pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
     if BASE.load(Ordering::Relaxed) == 0 || *MODE == Mode::Off {
         return;
     }
     let (x, y) = ((lparam & 0xffff) as i16 as i32, ((lparam >> 16) & 0xffff) as i16 as i32);
     match message {
         wm::WM_MOUSEMOVE => {
+            // MK_LBUTTON: a button-up missed (focus lost) does not keep a drag going.
+            BUTTON_HELD.store(wparam & 0x1 != 0, Ordering::Relaxed);
             if let Some([nx, ny]) = client_norm(hwnd, x, y) {
                 POS_X.store(nx.to_bits(), Ordering::Relaxed);
                 POS_Y.store(ny.to_bits(), Ordering::Relaxed);
@@ -1020,6 +1221,23 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, _wparam: usize, lparam: isize
                 }
             }
         }
+        wm::WM_LBUTTONDOWN => {
+            // On the world map only a click on its tab bar or side bar is ours.
+            if menu_on()
+                && let Some([nx, ny]) = client_norm(hwnd, x, y)
+            {
+                POS_X.store(nx.to_bits(), Ordering::Relaxed);
+                POS_Y.store(ny.to_bits(), Ordering::Relaxed);
+                HOVER_SUSPENDED.store(false, Ordering::Relaxed);
+                // Done at the next frame look (owner thread): focus, accept,
+                // tab or value, with the title's functions.
+                CLICK_POS_X.store(nx.to_bits(), Ordering::Relaxed);
+                CLICK_POS_Y.store(ny.to_bits(), Ordering::Relaxed);
+                CLICK_PENDING.store(true, Ordering::Relaxed);
+                BUTTON_HELD.store(true, Ordering::Relaxed);
+            }
+        }
+        wm::WM_LBUTTONUP => BUTTON_HELD.store(false, Ordering::Relaxed),
         _ => {}
     }
 }
@@ -1062,6 +1280,72 @@ unsafe fn install_frame(base: usize) {
     }
 }
 
+/// The hotkey behaviours' slots 0 and 8 through a noting thunk (log only).
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_hotkeys(base: usize) {
+    // SAFETY: `base` is the mapped title image and no title thread runs yet (the caller's
+    // promise): only the hotkey class's `.rdata` slots and our own allocation are read and
+    // written.
+    unsafe {
+        let slot_now = |slot: usize| -> usize {
+            // SAFETY: inside the mapped image (the caller checked its size).
+            ((base + HOTKEY_VTABLE + slot * 8) as *const usize).read_unaligned()
+        };
+        let holds = |slot: usize, function: usize| -> bool {
+            slot_now(slot) == base + function
+                || crate::vtslot::original_at(base + HOTKEY_VTABLE + slot * 8) == Some(base + function)
+        };
+        if HOTKEY_VTABLE + 0x50 > image_size(base)
+            || (0..3).any(|i| !holds(i, HOTKEY_FIRST[i]))
+            || HOTKEY_SLOTS.iter().any(|&(slot, f)| !holds(slot, f))
+        {
+            tracing::warn!("menu pointer: not build 1.0.2.1's hotkey vtable: tabs not logged");
+            return;
+        }
+        let codes: Vec<Vec<u8>> = HOTKEY_SLOTS
+            .iter()
+            .map(|&(slot, _)| crate::vtslot::thunk_with(slot as u32, on_hotkey as *const () as usize, slot_now(slot)))
+            .collect();
+        let stride = codes.iter().map(Vec::len).max().unwrap_or(0).next_multiple_of(16);
+        let bytes = stride * codes.len();
+        // SAFETY: a fresh allocation of ours.
+        let page = VirtualAlloc(std::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+        if page == 0 {
+            return;
+        }
+        for (i, code) in codes.iter().enumerate() {
+            // SAFETY: inside our allocation.
+            std::ptr::copy_nonoverlapping(code.as_ptr(), (page + i * stride) as *mut u8, code.len());
+        }
+        let mut old = 0;
+        // SAFETY: our allocation.
+        if VirtualProtect(page as _, bytes, PAGE_EXECUTE_READ, &mut old) == 0 {
+            return;
+        }
+        let mut written = 0;
+        for (i, &(slot, _)) in HOTKEY_SLOTS.iter().enumerate() {
+            let at = base + HOTKEY_VTABLE + slot * 8;
+            let expected = slot_now(slot);
+            let mut was = 0;
+            // SAFETY: an 8-byte pointer in `.rdata`, read above; no title thread runs.
+            {
+                if VirtualProtect(at as _, 8, PAGE_READWRITE, &mut was) == 0 {
+                    continue;
+                }
+                if (at as *const usize).read_unaligned() == expected {
+                    (at as *mut usize).write_unaligned(page + i * stride);
+                    written += 1;
+                    crate::vtslot::note(at, expected);
+                }
+                VirtualProtect(at as _, 8, was, &mut was);
+            }
+        }
+        tracing::info!(slots = written, "menu pointer: hotkey behaviours noted (tabs are logged with their rects in the dumps)");
+    }
+}
+
 /// Points the navigation class's slots at thunks of ours when
 /// `LARP_MENU_POINTER` is on and every function used is build 1.0.2.1's.
 ///
@@ -1087,9 +1371,13 @@ pub unsafe fn install(base: usize) {
             && bytes_match(base, SEL_TYPE_READ, &SEL_TYPE_READ_CODE)
             && bytes_match(base, TAB_TYPE_READ, &TAB_TYPE_READ_CODE)
             && bytes_match(base, RANGED_TYPE_READ, &RANGED_TYPE_READ_CODE)
+            && bytes_match(base, ACTIVATE, &ACTIVATE_CODE)
             && bytes_match(base, CONTROL_TYPE_READ, &CONTROL_TYPE_READ_CODE)
             && bytes_match(base, ADJ_TYPE_READ, &ADJ_TYPE_READ_CODE)
+            && bytes_match(base, ADJ_MESSAGE_TYPE, &ADJ_MESSAGE_TYPE_CODE)
+            && HANDLERS.iter().zip(HANDLER_CODES.iter()).all(|(&f, c)| bytes_match(base, f, c))
             && bytes_match(base, RANGED_STEP, &RANGED_STEP_CODE)
+            && bytes_match(base, RANGED_SET, &RANGED_SET_CODE)
             && bytes_match(base, ITEM_UNFOCUSED, &ITEM_UNFOCUSED_CODE)
             && bytes_match(base, ITEM_FOCUSED, &ITEM_FOCUSED_CODE)
             && bytes_match(base, FOCUS_TYPE_READ, &FOCUS_TYPE_READ_CODE)
@@ -1107,6 +1395,8 @@ pub unsafe fn install(base: usize) {
             && bytes_match(base, TAB_ITEM_TYPE_READ, &TAB_ITEM_TYPE_READ_CODE)
             && bytes_match(base, ACCEPT_TYPE_READ, &ACCEPT_TYPE_READ_CODE)
             // The type ids are joaat of the class names (initialized data).
+            && bytes_match(base, ACCEPT_TYPE_ID, &0x4557_a5df_u32.to_le_bytes())
+            && bytes_match(base, RESET_SINGLE_TYPE_ID, &0x8e7c_f5a6_u32.to_le_bytes())
             && bytes_match(base, FOCUSED_WIDGET, &FOCUSED_WIDGET_CODE);
         let Some(sections) = sections_of(base) else {
             tracing::warn!("menu pointer: the title's .text/.rdata not found: no mouse on the menus' items");
@@ -1187,6 +1477,7 @@ pub unsafe fn install(base: usize) {
             tracing::warn!(written, "menu pointer: not every navigation slot could be taken");
         }
         // SAFETY: the caller's promise.
+        install_hotkeys(base);
         // SAFETY: the caller's promise.
         // SAFETY: the caller's promise.
         install_frame(base);
