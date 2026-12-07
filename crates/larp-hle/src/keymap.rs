@@ -107,8 +107,7 @@ const PAUSE_ACTIONS: [u32; 2] = [joaat("INPUT_FRONTEND_PAUSE"), joaat("INPUT_FRO
 /// driver sends them; the title's key table, `crate::inputnames`, names
 /// none of them; test `aliases_are_no_real_key`). The list is
 /// `larp_game::prompts`' (the icon of each alias shows its key).
-pub(crate) const ALIAS_CODES: [u32; 18] =
-    [0x97, 0x98, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x0E, 0x0F];
+pub(crate) const ALIAS_CODES: [u32; 18] = larp_game::prompts::KEY_ALIAS_CODES;
 
 /// `param` is one of the aliases.
 pub(crate) fn is_alias(param: u32) -> bool {
@@ -463,6 +462,7 @@ fn alias_for(key: u32, route: &Route) -> Option<u32> {
     };
     list.push((key, route.clone(), alias));
     drop(list);
+    larp_game::prompts::set_key_alias(alias, key);
     tracing::info!(
         key = %key_name(key),
         route = %route.text(),

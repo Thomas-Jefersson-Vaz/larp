@@ -12,14 +12,15 @@
 //! of it is kept here. Prompts do not follow rebinding or a device change,
 //! and the title's animated prompts keep their own pictures.
 //!
-//! With [`use_native_icons`] the movie also gets an icon of its own for
+//! With [`use_native_icons`] (`LARP_PROMPT_ICONS`, [`native_requested`]) the
+//! movie also gets an icon of its own for
 //! each key and mouse source of the title (`KEY_*` = icon `0x100 + virtual
 //! key`, `MOUSE_*` = `0x200 + n`; [`native`], [`native_icon`]), beside the
 //! pad's, for a caller that has the title pick them.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use larp_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -45,6 +46,9 @@ pub enum Style {
     KeyCaps,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
+    /// The title's own pad pictures, unchanged: for the native key icons
+    /// ([`native_requested`]), which are added beside them.
+    Stock,
 }
 
 impl Style {
@@ -61,6 +65,7 @@ impl Style {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
+            Self::Stock => read_icons(movie).map(|_| movie.to_vec()),
         }
     }
 }
@@ -201,10 +206,20 @@ const MOVE_LABEL: &str = "\u{E108}";
 
 /// Whether the mouse's buttons, wheel and movement are drawn as pictures
 /// of a mouse ([`mouse`]) or named in text ("LMB", as before):
-/// `LARP_PROMPT_MOUSE_ICONS=1` draws them. Read once.
+/// `LARP_PROMPT_MOUSE_ICONS=1` draws them, `0` names them; unset, they are
+/// drawn with the native key icons ([`native_requested`]) only. Read once.
 pub fn mouse_icons() -> bool {
     static MOUSE_ICONS: OnceLock<bool> = OnceLock::new();
-    *MOUSE_ICONS.get_or_init(|| larp_core::switch::on("LARP_PROMPT_MOUSE_ICONS"))
+    *MOUSE_ICONS.get_or_init(|| larp_core::switch::tri("LARP_PROMPT_MOUSE_ICONS").unwrap_or_else(native_requested))
+}
+
+/// Whether the prompts show the key of their action with the keyboard and
+/// mouse in use (`LARP_PROMPT_ICONS`, `larp_hle::prompticons`): the icon
+/// movie keeps the pad's pictures and gets icons of its own for the keys
+/// and the mouse ([`use_native_icons`]). Read once.
+pub fn native_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_PROMPT_ICONS"))
 }
 
 /// What a key cap shows for a virtual key; `None` for a key without one.
@@ -409,6 +424,37 @@ fn mouse_key(param: u32) -> Option<u8> {
     })
 }
 
+/// The aliases of larp-hle's key routes (`keymap`): virtual keys no
+/// keyboard sends, a routed key reaches the mapper as, in the order given;
+/// each shows the key it stands for (as 0xE8 shows Esc). Windows' table
+/// (learn.microsoft.com "Virtual-Key Codes"): 0x97..=0x9F "Unassigned"
+/// (the first nine, as before), 0x3A..=0x40 "Undefined", 0x0E..=0x0F
+/// "Unassigned"; the title's key table names none (larp-hle's test
+/// `aliases_are_no_real_key`). The one list: larp-hle's `keymap` takes it.
+pub const KEY_ALIAS_CODES: [u32; 18] =
+    [0x97, 0x98, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x0E, 0x0F];
+/// The key each alias stands for (0 = not given), by its place in [`KEY_ALIAS_CODES`].
+static KEY_ALIASES: [AtomicU32; KEY_ALIAS_CODES.len()] = [const { AtomicU32::new(0) }; KEY_ALIAS_CODES.len()];
+
+fn alias_cell(param: u32) -> Option<&'static AtomicU32> {
+    KEY_ALIASES.get(KEY_ALIAS_CODES.iter().position(|&c| c == param)?)
+}
+
+/// larp-hle's `keymap` gives an alias: its icon shows `key`.
+pub fn set_key_alias(alias: u32, key: u32) {
+    if let Some(cell) = alias_cell(alias) {
+        cell.store(key, Ordering::Relaxed);
+    }
+}
+
+fn key_alias(param: u32) -> Option<u32> {
+    let cell = alias_cell(param)?;
+    match cell.load(Ordering::Relaxed) {
+        0 => None,
+        key => Some(key),
+    }
+}
+
 /// What the icon of a source parameter shows: the key's name as a key cap
 /// shows it, or a mouse picture ([`mouse_icons`]). `None` for a source
 /// without one (the extra mouse buttons 3 to 5, keys without a name).
@@ -446,6 +492,8 @@ pub fn native_label(param: u32) -> Option<&'static str> {
         // Esc as the pause actions get it outside the menus (larp-hle's
         // `keymap::KEY_ESC_GAME`: an unassigned virtual key).
         0xE8 => Some("Esc"),
+        // A routed key (larp-hle `keymap`): the key it stands for.
+        _ if key_alias(param).is_some() => native_label(key_alias(param)?),
         0..=0xFF => key_label_with(u8::try_from(param).ok()?, mouse),
         _ => None,
     }
