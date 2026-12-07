@@ -72,8 +72,8 @@ pub fn context(hash: u32) -> Option<&'static Context> {
     TABLE.get(&hash)
 }
 
-/// How many contexts the data has (349 of the title's 508: see the table's
-/// header).
+/// How many contexts the data has (every context of the title's control
+/// data: 508 in build 1.0.2.1).
 #[cfg(test)]
 fn count() -> usize {
     TABLE.len()
@@ -309,14 +309,12 @@ pub(crate) mod tests {
 
     #[test]
     fn the_kept_contexts_and_the_rule_for_the_rest() {
-        assert_eq!(count(), 349);
+        // Every context of the title's control data.
+        assert_eq!(count(), 508);
         let shop = context(joaat("ShopCatalogue")).expect("ShopCatalogue");
         assert_eq!(shop.name, "ShopCatalogue");
         assert_eq!(shop.group, GROUP_GAME_MENU);
         assert!(shop.actions.contains(&joaat("INPUT_GAME_MENU_CANCEL")));
-        // A context left out is one every rule reads as no context: each
-        // kept one has an action or is in GameMenu.
-        assert!(TABLE.values().all(|c| !c.actions.is_empty() || c.group == GROUP_GAME_MENU));
     }
 
     /// Every named row is the title's hash of its name: the tables hold ids
