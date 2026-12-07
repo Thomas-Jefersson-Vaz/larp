@@ -1448,6 +1448,10 @@ unsafe extern "C" fn device_event_hook() {
         u32::MAX => None,
         seen => Some(seen as u8),
     };
+    let source_ok = PROMPT_SOURCE_OK.load(Ordering::Relaxed) && prompt_source_made();
+    if bump_prompt_source(seen, now, source_ok) {
+        bump_prompt_source_now(now);
+    }
     if !title_sent && seen.is_none_or(|seen| seen == now) {
         return;
     }
@@ -1501,6 +1505,72 @@ unsafe extern "C" fn device_event_hook() {
     }
 }
 
+/// The frontend prompts' data source (`0x74dbb28`, vtable `0x6195cd0`): its
+/// fill (slot +8, `0x59d960`) runs again only when its versions `+0x9c` /
+/// `+0xa0` go up. Its own update (`0xcaba10`) bumps them when the prompts'
+/// actions change (a focus move on the Terms screen), never for a change of
+/// the device in use, so a screen whose actions stay (the start screen) kept
+/// the icons of the device it was built with (07/12, part 4 of the report
+/// `RE/ui/pad-tela-inicial-analise-2.md`). `0x22603d0` (its slots +0x20 to
+/// +0x38) is the title's own bump: `lock inc [rcx+0x9c]; lock inc
+/// [rcx+0xa0]; ret`.
+const PROMPT_SOURCE: usize = 0x074d_bb28;
+const PROMPT_SOURCE_VTABLE: usize = 0x0619_5cd0;
+const PROMPT_SOURCE_BUMP: usize = 0x0226_03d0;
+const PROMPT_SOURCE_BUMP_CODE: [u8; 15] = [
+    0xf0, 0xff, 0x81, 0x9c, 0x00, 0x00, 0x00, 0xf0, 0xff, 0x81, 0xa0, 0x00, 0x00, 0x00, 0xc3,
+];
+/// The versions' offsets in the source.
+const PROMPT_SOURCE_VERSION: usize = 0x9c;
+const PROMPT_SOURCE_VERSION_2: usize = 0xa0;
+/// The bump's code and the vtable's slot +0x20 pointing at it were compared at install.
+static PROMPT_SOURCE_OK: AtomicBool = AtomicBool::new(false);
+static PROMPT_SOURCE_LINES: AtomicU64 = AtomicU64::new(0);
+
+type BumpFn = unsafe extern "C" fn(usize);
+
+/// The source object is made (its vtable is `0x6195cd0`).
+fn prompt_source_made() -> bool {
+    // SAFETY: a pointer-sized read inside the image (checked at install).
+    unsafe { ((base() + PROMPT_SOURCE) as *const usize).read_volatile() == base() + PROMPT_SOURCE_VTABLE }
+}
+
+/// Once per change of the device in use (`seen` = the device byte of the
+/// pass before, `now` = this pass's), with the source checked (`source_ok`):
+/// tell the prompts' data source it changed, so the screens fill their
+/// prompts again with the icons of the device in use.
+fn bump_prompt_source(seen: Option<u8>, now: u8, source_ok: bool) -> bool {
+    source_ok && now != NO_DEVICE && seen.is_some_and(|seen| seen != now)
+}
+
+/// Calls the title's `0x22603d0` on the source (inside the hook of
+/// `0x85ea30`, on the title's thread; the increments are `lock`ed).
+fn bump_prompt_source_now(device: u8) {
+    let source = base() + PROMPT_SOURCE;
+    let versions = || {
+        // SAFETY: two `u32`s of the source object inside the image (checked at install).
+        unsafe {
+            (
+                ((source + PROMPT_SOURCE_VERSION) as *const u32).read_volatile(),
+                ((source + PROMPT_SOURCE_VERSION_2) as *const u32).read_volatile(),
+            )
+        }
+    };
+    let before = versions();
+    // SAFETY: build 1.0.2.1's function (bytes compared at install) on its
+    // own object (vtable checked just now).
+    unsafe { std::mem::transmute::<usize, BumpFn>(base() + PROMPT_SOURCE_BUMP)(source) };
+    let after = versions();
+    if PROMPT_SOURCE_LINES.fetch_add(1, Ordering::Relaxed) < 64 {
+        tracing::info!(
+            device,
+            versions = format_args!("{}/{} -> {}/{}", before.0, before.1, after.0, after.1),
+            frame = larp_gpu::frame::current(),
+            "prompt icons: the prompt bar's source told it changed (0x22603d0 on 0x74dbb28: versions +0x9c/+0xa0 a->b)"
+        );
+    }
+}
+
 /// Hooks `0x85ea30` when it and the functions the layer calls are build
 /// 1.0.2.1's; otherwise nothing changes for that event.
 ///
@@ -1525,6 +1595,17 @@ unsafe fn install_device_event(base: usize, size: usize) {
     if [ANNOUNCED_DEVICE + 1, DEVICE_LIST + 0x20 * 8].iter().any(|&end| end > size) {
         tracing::warn!("prompt icons: the image is too small for build 1.0.2.1: the title's \"controller\" event is left alone");
         return;
+    }
+    // The prompts' data source's bump (optional: without it the rest stays).
+    let slot = (PROMPT_SOURCE_VTABLE + 0x28 <= size)
+        // SAFETY: inside the image (checked).
+        .then(|| unsafe { ((base + PROMPT_SOURCE_VTABLE + 0x20) as *const usize).read_unaligned() });
+    let source_ok = bytes_match(base, PROMPT_SOURCE_BUMP, &PROMPT_SOURCE_BUMP_CODE)
+        && slot == Some(base + PROMPT_SOURCE_BUMP)
+        && PROMPT_SOURCE + PROMPT_SOURCE_VERSION_2 + 4 <= size;
+    PROMPT_SOURCE_OK.store(source_ok, Ordering::Relaxed);
+    if !source_ok {
+        tracing::warn!("prompt icons: the prompts' data source 0x74dbb28 / its bump 0x22603d0 are not build 1.0.2.1's: the screens are not told of a device change");
     }
     // SAFETY: the caller's promise; whole instructions without branches or
     // RIP-relative operands, at the function's entry.
@@ -1670,7 +1751,19 @@ mod tests {
 
 #[cfg(test)]
 mod device_event_tests {
-    use super::{DeviceEventStep, NO_DEVICE, device_event_step, key_or_mouse_source, title_announced};
+    use super::{DeviceEventStep, NO_DEVICE, bump_prompt_source, device_event_step, key_or_mouse_source, title_announced};
+
+    /// The source is told once per change of the device in use, never for
+    /// the first device seen, the same device again, "none", or unchecked code.
+    #[test]
+    fn the_prompt_source_is_bumped_once_per_device_change() {
+        assert!(bump_prompt_source(Some(0), 1, true));
+        assert!(bump_prompt_source(Some(1), 0, true));
+        assert!(!bump_prompt_source(Some(1), 1, true));
+        assert!(!bump_prompt_source(None, 1, true));
+        assert!(!bump_prompt_source(Some(1), NO_DEVICE, true));
+        assert!(!bump_prompt_source(Some(0), 1, false));
+    }
 
     #[test]
     fn the_title_announces_when_its_kept_device_becomes_another_device() {
