@@ -594,6 +594,17 @@ pub(crate) fn prompts_seen() -> Vec<(u32, u64)> {
     PROMPTS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(&a, &at)| (a, now.saturating_sub(at))).collect()
 }
 
+/// The alias of `action`'s route by prompt while its prompt is on screen
+/// (built within the window): the key that does the action now, for its
+/// icon (`crate::prompticons`: the lockpick prompt's F in front of the R).
+pub(crate) fn prompt_alias_on_screen(action: u32) -> Option<u32> {
+    let seen = PROMPTS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).get(&action).copied()?;
+    if now_us().saturating_sub(seen) > prompt_window(action) {
+        return None;
+    }
+    ALIASES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(_, r, _)| r.prompt == Some(action)).map(|&(_, _, a)| a)
+}
+
 static PROMPT_ROUTE_LINES: AtomicU32 = AtomicU32::new(0);
 const PROMPT_ROUTE_LINES_MAX: u32 = 40;
 
