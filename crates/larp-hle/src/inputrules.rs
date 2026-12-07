@@ -179,8 +179,9 @@ pub fn esc_route(active: &[u32], is_esc_cancel: impl Fn(u32) -> bool) -> Option<
 // ---------------------------------------------------------------------------
 
 /// The right-stick axes of the contexts that switch the camera off (the
-/// stick minigames), fed by the mouse: `action`, `X|Y`, contexts (hashes),
-/// mode (`delta`, `position:<hashes>`), tab-separated.
+/// stick minigames) and the aircraft's pitch and roll, fed by the mouse:
+/// `action`, `X|Y`, contexts (hashes), mode (`delta`, `position:<hashes>`,
+/// `flight`), tab-separated.
 const MOUSE_AXES_TSV: &str = include_str!("keymap_mouse_axes.tsv");
 
 /// The mouse's axis a row takes.
@@ -197,6 +198,8 @@ pub enum AxisMode {
     Delta,
     /// As the stick's POSITION in these contexts (a subset of the row's).
     Position(Vec<u32>),
+    /// The aircraft's pitch and roll, from the pilot's seat.
+    Flight,
 }
 
 /// A row of [`MOUSE_AXES_TSV`].
@@ -229,6 +232,7 @@ fn parse_axis_row(line: &'static str) -> Option<AxisRow> {
     }
     let contexts = f.get(2).map(|v| hashes(v)).unwrap_or_default();
     let mode = match f.get(3).map(|m| m.trim()) {
+        Some("flight") => AxisMode::Flight,
         Some(m) if m.starts_with("position:") => {
             AxisMode::Position(hashes(&m["position:".len()..]).into_iter().filter(|h| contexts.contains(h)).collect())
         }
@@ -243,9 +247,10 @@ pub fn mouse_axis_rows() -> &'static [AxisRow] {
     &ROWS
 }
 
-/// A context whose own right-stick axes take the mouse: a stick minigame.
+/// A context whose own right-stick axes take the mouse: a stick minigame
+/// (a row that is not the aircraft's).
 pub fn is_mouse_axis_context(hash: u32) -> bool {
-    mouse_axis_rows().iter().any(|r| r.contexts.contains(&hash))
+    mouse_axis_rows().iter().any(|r| r.mode != AxisMode::Flight && r.contexts.contains(&hash))
 }
 
 /// The contexts where the title reads a row's axis as the stick's POSITION
@@ -481,8 +486,11 @@ pub(crate) mod tests {
         let rows = mouse_axis_rows();
         let lines = MOUSE_AXES_TSV.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).count();
         assert_eq!(rows.len(), lines);
+        assert_eq!(rows.iter().filter(|r| r.mode == AxisMode::Flight).count(), 4);
         assert_eq!(rows.iter().filter(|r| r.mode == AxisMode::Delta).count(), 4);
         assert_eq!(mouse_axis_position_contexts(), &[0xd8f9_e406, 0xf4fd_c93b]);
         assert!(is_mouse_axis_context(0x243f_5354));
+        // The aircraft's context is not a stick minigame's.
+        assert!(!is_mouse_axis_context(0x5b9a_e1ea));
     }
 }

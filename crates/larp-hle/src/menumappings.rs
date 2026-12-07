@@ -84,7 +84,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 use crate::input_state::{self, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_X1, BUTTON_X2, MouseNow};
-use crate::inputrules::MouseAxis;
+use crate::inputrules::{AxisMode, MouseAxis};
 use crate::namehash::joaat;
 
 const PREFERRED: usize = 0x1_4000_0000;
@@ -224,7 +224,7 @@ struct Source {
     param2: u32,
 }
 
-const SOURCES: [Source; 13] = [
+const SOURCES: [Source; 15] = [
     Source {
         name: "CURSOR_X",
         param: CURSOR_X,
@@ -293,6 +293,20 @@ const SOURCES: [Source; 13] = [
         param: MOUSE_Y,
         param2: INVALID_SOURCE,
     },
+    // The flight stick (`LARP_NATIVE_FLIGHT_MOUSE`, `keymap_mouse_axes.tsv` mode
+    // `flight`): the same axes in sources of their own, with the flags of the
+    // aircraft's own left-stick mapping (the title's flight invert, if any),
+    // not the camera's or the wheel's.
+    Source {
+        name: "FLIGHT_MOUSE_X",
+        param: MOUSE_X,
+        param2: INVALID_SOURCE,
+    },
+    Source {
+        name: "FLIGHT_MOUSE_Y",
+        param: MOUSE_Y,
+        param2: INVALID_SOURCE,
+    },
 ];
 const S_X: usize = 0;
 const S_Y: usize = 1;
@@ -307,6 +321,8 @@ const S_MOUSE_X: usize = 9;
 const S_MOUSE_Y: usize = 10;
 const S_RADIAL_X: usize = 11;
 const S_RADIAL_Y: usize = 12;
+const S_FLIGHT_X: usize = 13;
+const S_FLIGHT_Y: usize = 14;
 
 /// `LARP_NATIVE_MOUSE_LOOK` (`crate::mouselook`): the look actions get the
 /// mouse's relative axes, with the flags of the stick mapping the layout has
@@ -345,18 +361,48 @@ const RADIAL_MAPPINGS: [(&str, u32, usize, &[u32]); 4] = [
 /// `crate::inputrules::mouse_axis_rows`).
 ///
 /// `(action, source)` of the stick minigames' rows (contexts that switch the
-/// camera off), the wheel's own left out.
+/// camera off), the wheel's own and the flight axes ([`flight_mouse_axes`])
+/// left out.
 fn minigame_axes() -> &'static [(&'static str, usize)] {
     static LIST: LazyLock<Vec<(&'static str, usize)>> = LazyLock::new(|| {
         crate::inputrules::mouse_axis_rows()
             .iter()
-            .filter(|r| !RADIAL_MAPPINGS.iter().any(|m| m.0 == r.action))
+            .filter(|r| r.mode != AxisMode::Flight && !RADIAL_MAPPINGS.iter().any(|m| m.0 == r.action))
             .map(|r| (r.action, if r.axis == MouseAxis::X { S_RADIAL_X } else { S_RADIAL_Y }))
             .collect()
     });
     &LIST
 }
 
+/// The flight axes of `keymap_mouse_axes.tsv` (mode `flight`), `(action, source)`:
+/// the aircraft's pitch and roll on the left stick, own actions of the
+/// flight sets that are children of `InVehicle` (`0x5B9AE1EA` FLY,
+/// `0x50343D6E` PLANE). That context is the car's too, so the gate is the
+/// pilot's seat (`crate::vehicle::flight_mouse_active`), where
+/// `crate::nativekbm` sends the flight stick's position. Empty with
+/// `LARP_NATIVE_FLIGHT_MOUSE` off (no mapping added).
+fn flight_mouse_axes() -> &'static [(&'static str, usize)] {
+    static LIST: LazyLock<Vec<(&'static str, usize)>> = LazyLock::new(|| {
+        if !crate::input_gates::gates().flight_mouse {
+            return Vec::new();
+        }
+        crate::inputrules::mouse_axis_rows()
+            .iter()
+            .filter(|r| r.mode == AxisMode::Flight)
+            .map(|r| (r.action, if r.axis == MouseAxis::X { S_FLIGHT_X } else { S_FLIGHT_Y }))
+            .collect()
+    });
+    &LIST
+}
+
+/// The actions whose left-stick mapping gives the flight sources' flags
+/// (whole axis; bit 0 = inverted, the title's own option if it has one).
+const FLIGHT_FLAGS_FROM: [(&str, u32, usize, &[u32]); 2] = [
+    ("INPUT_VEH_FLY_ROLL_LR", SEQ_DIRECT, S_FLIGHT_X, &[PAD_LX, PAD_RX]),
+    ("INPUT_VEH_FLY_PITCH_UD", SEQ_DIRECT, S_FLIGHT_Y, &[PAD_LY, PAD_RY]),
+];
+const _: () = assert!(joaat("INPUT_VEH_FLY_ROLL_LR") == 0x3c8a_b570);
+const _: () = assert!(joaat("INPUT_VEH_FLY_PITCH_UD") == 0xe67e_1e57);
 
 
 /// Whole axis, not inverted: what the default layout's `PAD_RX/RY` use.
@@ -559,6 +605,7 @@ fn active_mappings() -> &'static [(&'static str, u32, usize)] {
                     .map(|&(action, sequence, source, _)| (action, sequence, source)),
             );
             list.extend(minigame_axes().iter().map(|&(action, source)| (action, SEQ_DIRECT, source)));
+            list.extend(flight_mouse_axes().iter().map(|&(action, source)| (action, SEQ_DIRECT, source)));
         }
         list
     });
@@ -1005,7 +1052,11 @@ unsafe fn inject(resolver: usize) {
     // title's invert option), read before ours go in.
     if menu && crate::mouselook::active() {
         let mut logged = LOOK_FLAGS_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
-        for (k, &(action, _, source, wanted)) in LOOK_MAPPINGS.iter().chain(&RADIAL_MAPPINGS).enumerate() {
+        // The flight sources too, from the aircraft's own stick mapping, when
+        // the flight axes are in (`LARP_NATIVE_FLIGHT_MOUSE`).
+        let flight: &[(&str, u32, usize, &[u32])] =
+            if flight_mouse_axes().is_empty() { &[] } else { &FLIGHT_FLAGS_FROM };
+        for (k, &(action, _, source, wanted)) in LOOK_MAPPINGS.iter().chain(&RADIAL_MAPPINGS).chain(flight).enumerate() {
             // SAFETY: the resolver the title just compiled and its root.
             let got = unsafe { stick_flags(resolver, root, action_hash(action), wanted) };
             let flags = got.map_or(FLAGS_WHOLE_AXIS, |(f, _)| f);

@@ -57,7 +57,7 @@
 //!   for [`HOLD_MS`] after the last REAL mouse motion (non-zero counts sent,
 //!   `note_sent`). Not by the source's class as the engine's PC version: with value 0 the look
 //!   source is only the last device used, so a key held to walk, drive or
-//!   fly kept the camera held for ever.
+//!   fly kept the camera held for ever. With the flight mouse no hold at all.
 //! - The sensitivity `t` is the title's own setting (`crate::mousesens`):
 //!   `mouse{Horizontal,Vertical}LookSensitivity`, or
 //!   `mouseAim{Horizontal,Vertical}Sensitivity` while the title's camera
@@ -528,6 +528,8 @@ struct Window {
     /// Calls that wrote a non-zero input length (`+0x80`), and its maximum.
     length_calls: u64,
     max_length: f32,
+    /// Calls with the flight mouse on: no turn written (the mouse flies).
+    flight_calls: u64,
 }
 
 static WINDOW: LazyLock<Mutex<Window>> = LazyLock::new(|| Mutex::new(Window::default()));
@@ -592,6 +594,21 @@ unsafe fn mouse_branch(node: usize) -> bool {
         if !lr_mouse && !ud_mouse {
             w.pad_calls += 1;
             return false;
+        }
+        if crate::vehicle::flight_mouse_active() {
+            // The flight mouse: `MOUSE_X/Y` are the aircraft's stick position
+            // (`crate::nativekbm`'s flight stick), not a look. The node gives no
+            // turn and no "looked" length (the title's code would turn the
+            // position into a steady turn): the camera follows the aircraft.
+            // Written through `crate::memcheck`, as the look's output below.
+            if !crate::memcheck::write(output, [0.0f32; 4])
+                || !crate::memcheck::write(node + NODE_LAST_INPUT, [0.0f32; 4])
+                || !crate::memcheck::write(node + NODE_LENGTH, [0.0f32; 4])
+            {
+                return false;
+            }
+            w.flight_calls += 1;
+            return true;
         }
         if !lr_mouse || !ud_mouse {
             // One axis from the pad: the engine's PC version takes the mouse branch for both.
@@ -730,6 +747,8 @@ struct FollowWindow {
     min_title_weight: f32,
     /// Neither: the title's own auto-center ran.
     free: u64,
+    /// Tests with the flight mouse on (no hold, the title's auto-center).
+    flight: u64,
     /// The look source of the keyboard/mouse class without real mouse
     /// motion, where the title would recenter: not held (the old rule held).
     keyboard_ignored: u64,
@@ -768,6 +787,27 @@ unsafe extern "C" fn look_test_hook(block: usize, cfg: usize) -> u8 {
     let base = BASE.load(Ordering::Acquire);
     let now = now_us();
     let (mouse, lr) = look_source_is_mouse(base);
+    // The flight mouse (`crate::vehicle::flight_mouse_active`): the mouse is
+    // the aircraft's stick, not a look. No hold, and with the look source of
+    // the keyboard/mouse class not the title's "looking" either (its look
+    // actions carry the stick's position there): the title's own auto-center
+    // puts the camera back behind the aircraft. A pad look stays the title's.
+    if crate::vehicle::flight_mouse_active() {
+        HELD_THIS_CALL.with(|c| c.set(false));
+        WAS_HELD.store(false, Ordering::Relaxed);
+        let looked_now = looked && !mouse;
+        let mut w = FOLLOW_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        if w.tests == 0 {
+            w.min_title_weight = FOLLOW_FREE;
+        }
+        w.tests += 1;
+        w.flight += 1;
+        w.title_looked += u64::from(looked);
+        w.mouse_source += u64::from(mouse);
+        w.free += u64::from(!looked_now);
+        w.last_block = block;
+        return u8::from(looked_now);
+    }
     // The hold: only real mouse motion in the last `HOLD_US` (stamped by
     // `note_sent`), not the class of the look source (a key as the last
     // device used is "keyboard ignored": the title's auto-center runs).
@@ -944,6 +984,7 @@ fn follow_summary() {
         weight_raised = w.weight_raised,
         min_title_weight = w.min_title_weight,
         title_free = w.free,
+        flight_mouse = w.flight,
         keyboard_ignored = w.keyboard_ignored,
         hold_on = w.hold_on,
         hold_off = w.hold_off,
@@ -1037,6 +1078,7 @@ pub(crate) fn tick() {
         pad_calls = w.pad_calls,
         mixed_calls = w.mixed_calls,
         repeat_calls = w.repeat_calls,
+        flight_calls = w.flight_calls,
         nodes = w.nodes.len(),
         lr_source = %label(lr),
         ud_source = %label(ud),

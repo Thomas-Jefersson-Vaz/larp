@@ -87,6 +87,7 @@ Columns: action; mouse axis `X`/`Y`; context hashes; mode. The modes:
 
 - `delta`: the motion;
 - `position:<contexts>`: the title reads the stick's position there, so the axis is sent as a
-  centred stick.
+  centred stick;
+- `flight`: aircraft pitch and roll in the pilot's seat, with `LARP_NATIVE_FLIGHT_MOUSE`.
 
 The tests `the_mouse_axes_rows_parse` and `mouse_axes_name_known_contexts` check the rows.
