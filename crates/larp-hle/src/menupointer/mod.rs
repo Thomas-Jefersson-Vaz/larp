@@ -24,6 +24,17 @@
 //!   item stayed lit: the visual is read elsewhere; the dumps log the focus
 //!   behaviour's bytes per item (the PC build of the same UI: `uiScreenFocusableBehavior +0x20` bit
 //!   `0x100` = hover) to find it.
+//! - wheel: one D-pad step per notch in the focused list, the title's own
+//!   step (`0x232fe90` with its step message `0x63179f0 {dx, dy}`, what the
+//!   navigation's handler `0x18601e0` sends for a direction): the list
+//!   scrolls with the focus (`0x232ffc0` -> `0x2a28b90` bring into view,
+//!   `0x57ceda0` -> `0x232e4f0` scroll/`FocusLinearIndex`), also to rows a
+//!   virtualizing list has not built yet. The PC build of the same UI does the same: its screen
+//!   listener's `Wheel` (`4c4bc8` -> `4df358`) calls the nav's step
+//!   `4b382c(nav, dir, dir)`. (`0x232ed00`, used earlier, only focuses
+//!   a built row and never scrolls: the focus left the screen, measured in
+//!   a test log.) Wheel and keys suspend the hover
+//!   until the mouse really moves;
 //! - left click on an item: focused natively; accepting it: no native path
 //!   found yet (nothing pressed, logged); right click (back): same.
 //! - per frame: the looks run in the UI's per-frame update (`0x31f560`,
@@ -97,6 +108,8 @@ mod screens;
 use screens::*;
 mod click;
 use click::*;
+mod wheel;
+use wheel::*;
 
 const PREFERRED: usize = 0x1_4000_0000;
 
@@ -236,6 +249,8 @@ const TAB_ITEM_TYPE_READ_CODE: [u8; 9] = [0x8b, 0x05, 0xba, 0x99, 0xf4, 0x03, 0x
 /// `[0x146969860]`): the click goes to the one that waits for Accept.
 const ACCEPT_TYPE_READ: usize = 0x02a5_06f0;
 const ACCEPT_TYPE_READ_CODE: [u8; 9] = [0x8b, 0x05, 0xaa, 0x90, 0xf1, 0x03, 0x89, 0x01, 0xc3];
+const NAV_FOCUS_INDEX: u64 = 0x150;
+const NAV_GRID: u64 = 0x19c;
 const NAV_HAS_FOCUS: u64 = 0x1b1;
 const LIVE_MAX: usize = 64;
 /// A nav counts as on screen while one of its slots ran this recently.
@@ -848,6 +863,85 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                 }
             }
         }
+        // Wheel: the title's D-pad step per notch in the focused list (the list
+        // scrolls with its focus, as with the pad; the PC build's `4df358` calls its
+        // nav step the same way). The focused item's leaf; no focused item
+        // known: the root (the step goes down the focused branch itself).
+        let wheel = WHEEL_STEPS.swap(0, Ordering::Relaxed);
+        // The user's choice A: over a panel that the right stick scrolls
+        // (`uiScreenSecondaryScrollBehavior`: the Log's `SV_Brief`, the info
+        // panels) and not over a list's item, the wheel is that stick: the
+        // panel's own handler gets `AnalogMoveSecondary` {0, dy} (`0x232d0d0` ->
+        // `0x232d1c0` -> `0x232d230`; the focus is not touched). Elsewhere the
+        // lists step as below.
+        if wheel != 0
+            && hit == 0
+            && SECONDARY_SCROLL_OK.load(Ordering::Relaxed)
+            && let Some(p) = ui_point(&r.canvas, pos)
+            // SAFETY: the owner thread (the frame look); the calls' bytes matched at install.
+            && let Some((panel, widget, rect)) = secondary_scroll_at(base, top_widget(r.widget), p)
+        {
+            // Wheel up = the content back (as the pad's up: negative).
+            let dy = -(wheel as f32) * WHEEL_PANEL_STICK;
+            let wanted = type_id_at(ANALOG_SECONDARY_TYPE_ID);
+            // SAFETY: the owner thread; a live behaviour found this look.
+            let result = hand_message_with(base, panel, wanted, 0, Some([0.0, dy]));
+            WHEEL_PANEL_SCROLLS.fetch_add(u64::from(result == Some(2)), Ordering::Relaxed);
+            static PANEL_LINES: AtomicU32 = AtomicU32::new(0);
+            if PANEL_LINES.fetch_add(1, Ordering::Relaxed) < 40 {
+                tracing::info!(
+                    wheel,
+                    panel = format_args!("{panel:#x}"),
+                    widget = format_args!("{widget:#x}"),
+                    rect = ?rect,
+                    dy,
+                    result = ?result,
+                    focused = format_args!("{focus:#x}"),
+                    "menu pointer: wheel over a panel: AnalogMoveSecondary {{0, dy}} to its uiScreenSecondaryScrollBehavior (0x232d0d0, the right stick's path; result 0 = not handled, 1 = at its end, 2 = scrolled); the focus is not moved"
+                );
+            }
+            return;
+        }
+        if wheel != 0 {
+            let leaf = r.items.iter().find(|i| i.widget == focus).map_or(r.nav, |i| i.leaf);
+            // SAFETY: the owner thread; a nav of this look (checked again in the reads).
+            let (column, row, index_before) =
+                (rd::<i32>(leaf + NAV_GRID), rd::<i32>(leaf + NAV_GRID + 4), rd::<i32>(leaf + NAV_FOCUS_INDEX));
+            let (dx, dy) = wheel_direction(column, row, wheel > 0);
+            let mut moved = 0u32;
+            let mut last = 0u32;
+            for _ in 0..wheel.unsigned_abs() {
+                // SAFETY: the owner thread (the frame look); the step's bytes and message class matched at install.
+                last = nav_step(base, leaf, dx, dy);
+                if last != 2 {
+                    break;
+                }
+                moved += 1;
+            }
+            WHEEL_LIST_STEPS.fetch_add(u64::from(moved), Ordering::Relaxed);
+            if moved == 0 {
+                WHEEL_LIST_ENDS.fetch_add(1, Ordering::Relaxed);
+            }
+            static LINES: AtomicU32 = AtomicU32::new(0);
+            if LINES.fetch_add(1, Ordering::Relaxed) < 40 {
+                // SAFETY: as above.
+                let (index_after, focused_after) = (rd::<i32>(leaf + NAV_FOCUS_INDEX), focused_widget(base, r.nav));
+                tracing::info!(
+                    wheel,
+                    leaf = format_args!("{leaf:#x}"),
+                    grid = format_args!("{column},{row}"),
+                    dx,
+                    dy,
+                    moved,
+                    last_result = last,
+                    index_before,
+                    index_after,
+                    focused_before = format_args!("{focus:#x}"),
+                    focused_after = format_args!("{focused_after:#x}"),
+                    "menu pointer: wheel: the D-pad's step in the focused list (0x232fe90, message 0x63179f0 {{dx, dy}}; 2 = moved, the list scrolls with it)"
+                );
+            }
+        }
     }
 }
 
@@ -1057,6 +1151,7 @@ fn summary() {
         cross_refused_before_drop = CROSS_REFUSED_EARLY.swap(0, Ordering::Relaxed),
         cross_focus_given_back = CROSS_GIVEN_BACK.swap(0, Ordering::Relaxed),
         cross_other_context_skipped = CROSS_NOT_SAME_CONTEXT.swap(0, Ordering::Relaxed),
+        wheel_panel_scrolls = WHEEL_PANEL_SCROLLS.swap(0, Ordering::Relaxed),
         branch_drops = BRANCH_DROPS.swap(0, Ordering::Relaxed),
         hover_latency_ms = %{
             let (p50, p95, n) = take_latency();
@@ -1066,6 +1161,9 @@ fn summary() {
         accepted = ACCEPTED.swap(0, Ordering::Relaxed),
         value_changes = VALUE_CHANGES.swap(0, Ordering::Relaxed),
         clicks_outside = OUTSIDE.swap(0, Ordering::Relaxed),
+        wheel_steps = WHEELS.swap(0, Ordering::Relaxed),
+        wheel_list_steps = WHEEL_LIST_STEPS.swap(0, Ordering::Relaxed),
+        wheel_list_ends = WHEEL_LIST_ENDS.swap(0, Ordering::Relaxed),
         "menu pointer: the last ~5 s"
     );
 }
@@ -1267,6 +1365,22 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             }
         }
         wm::WM_LBUTTONUP => BUTTON_HELD.store(false, Ordering::Relaxed),
+        wm::WM_MOUSEWHEEL => {
+            if !menu_on() {
+                WHEEL_REST.store(0, Ordering::Relaxed);
+                return;
+            }
+            let delta = i32::from(((wparam >> 16) & 0xffff) as u16 as i16);
+            let total = WHEEL_REST.fetch_add(delta, Ordering::Relaxed) + delta;
+            let notches = total / WHEEL_NOTCH;
+            if notches != 0 {
+                WHEEL_REST.fetch_sub(notches * WHEEL_NOTCH, Ordering::Relaxed);
+                // The wheel owns the focus now, not the item under the mouse.
+                suspend_hover("wheel");
+                WHEEL_STEPS.fetch_add(notches.clamp(-8, 8), Ordering::Relaxed);
+                WHEELS.fetch_add(u64::from(notches.unsigned_abs()), Ordering::Relaxed);
+            }
+        }
         _ => {}
     }
 }
@@ -1395,6 +1509,9 @@ pub unsafe fn install(base: usize) {
             && bytes_match(base, NAV_STEP_BYTES_AT, &NAV_STEP_BYTES_CODE)
             && bytes_match(base, NAV_STEP_TYPE_CMP, &NAV_STEP_TYPE_CMP_CODE)
             && bytes_match(base, STEP_MESSAGE_TYPE_ID, &STEP_MESSAGE_TYPE.to_le_bytes())
+            && STEP_MESSAGE_SLOTS.iter().enumerate().all(|(i, &f)| {
+                bytes_match(base, STEP_MESSAGE_VTABLE + i * 8, &((base + f) as u64).to_le_bytes())
+            })
             && bytes_match(base, DROP_BRANCH, &DROP_BRANCH_CODE)
             && bytes_match(base, SET_HOVERED, &SET_HOVERED_CODE)
             && bytes_match(base, SEL_TYPE_READ, &SEL_TYPE_READ_CODE)
@@ -1436,6 +1553,19 @@ pub unsafe fn install(base: usize) {
             tracing::warn!("menu pointer: not build 1.0.2.1's code: no mouse on the menus' items");
             return;
         }
+        // The panels' scroll (the right stick's message): the handler, its
+        // vtable's slot 21, the speed, the type getter and the type id, 1.0.2.1's.
+        let secondary_ok = bytes_match(base, SECONDARY_SCROLL_HANDLER, &SECONDARY_SCROLL_HANDLER_CODE)
+            && bytes_match(base, SECONDARY_SCROLL_VTABLE + 21 * 8, &((base + SECONDARY_SCROLL_HANDLER) as u64).to_le_bytes())
+            && bytes_match(base, SECONDARY_SCROLL_SPEED, &SECONDARY_SCROLL_SPEED_CODE)
+            && bytes_match(base, ANALOG_SECONDARY_TYPE_READ, &ANALOG_SECONDARY_TYPE_READ_CODE)
+            && bytes_match(base, ANALOG_SECONDARY_TYPE_ID, &ANALOG_SECONDARY_TYPE_VALUE.to_le_bytes());
+        SECONDARY_SCROLL_OK.store(secondary_ok, Ordering::Relaxed);
+        tracing::info!(
+            ok = secondary_ok,
+            stick_per_notch = WHEEL_PANEL_STICK,
+            "menu pointer: wheel over a panel = the right stick's AnalogMoveSecondary to its uiScreenSecondaryScrollBehavior (0x232d0d0); over a list = the D-pad step"
+        );
         // The input context's vtable (its event handler in slot 4).
         let ctx_ok = bytes_match(base, CTX_VTABLE + CTX_HANDLER_SLOT * 8, &((base + CTX_HANDLER) as u64).to_le_bytes());
         CTX_OK.store(ctx_ok, Ordering::Relaxed);
@@ -1525,5 +1655,32 @@ pub unsafe fn install(base: usize) {
             step_call = format_args!("{:#x}", PREFERRED + NAV_STEP),
             "menu pointer: the menus' navigation goes through us (no simulated input: hover/click focus natively, the wheel takes the title's D-pad step; accept and back pending)"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_direction_follows_the_lists_axis() {
+        // Settings list: no column, a row (leaf_grid=-1,2): up = previous row.
+        assert_eq!(wheel_direction(-1, 2, true), (0, -1));
+        assert_eq!(wheel_direction(-1, 2, false), (0, 1));
+        // Only a column: a horizontal list.
+        assert_eq!(wheel_direction(3, -1, true), (-1, 0));
+        assert_eq!(wheel_direction(3, -1, false), (1, 0));
+        // A grid or nothing known yet: rows.
+        assert_eq!(wheel_direction(1, 1, false), (0, 1));
+        assert_eq!(wheel_direction(-1, -1, true), (0, -1));
+    }
+
+    #[test]
+    fn step_message_has_the_handlers_layout() {
+        assert_eq!(std::mem::offset_of!(StepMessage, zero), 8);
+        assert_eq!(std::mem::offset_of!(StepMessage, flag), 0xc);
+        assert_eq!(std::mem::offset_of!(StepMessage, dx), 0x10);
+        assert_eq!(std::mem::offset_of!(StepMessage, dy), 0x11);
+        assert_eq!(std::mem::size_of::<StepMessage>(), 0x40);
     }
 }
