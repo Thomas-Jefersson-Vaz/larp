@@ -513,6 +513,14 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
         let has_focus = rd::<u8>(root + NAV_HAS_FOCUS) != 0;
         if has_focus {
             FOCUS_TICKS.fetch_add(1, Ordering::Relaxed);
+            // The keyboard page: the focused screen's widget and the focused
+            // row's width (its wide layout check).
+            if let Some(r) = roots.first() {
+                crate::keymapscreen::note_ui_widget(r.widget as usize);
+                if let Some(item) = r.items.iter().find(|i| i.widget == r.focused) {
+                    crate::keymaprow::note_focus_rect(item.rect, r.canvas);
+                }
+            }
         }
 
         // What the window's thread and the pad's poll work from.
@@ -593,6 +601,21 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
         // focused item's focus visual off (`0x230b540`, the nav keeps its index);
         // keys / pad / wheel take the focus back (hover off until the mouse moves).
         let pos = [f32::from_bits(POS_X.load(Ordering::Relaxed)), f32::from_bits(POS_Y.load(Ordering::Relaxed))];
+        // The keyboard page's keys on the right: the key under the mouse is the
+        // row's selected key (on a real move only; the arrows choose it too).
+        if crate::keymaprow::desc_value() && crate::keymapscreen::page_shown() {
+            static LAST_MOVES: AtomicU64 = AtomicU64::new(0);
+            let moves = MOVES.load(Ordering::Relaxed);
+            if LAST_MOVES.swap(moves, Ordering::Relaxed) != moves
+                && let Some(p) = ui_point(&r.canvas, pos)
+                && let Some(item) = r.items.iter().find(|i| contains(&i.rect, p))
+                && let Some((row, _)) = keymap_row_of(item.widget)
+            {
+                // SAFETY: the owner thread; a live item of this look.
+                let slot = keymap_slot_at(base, item, p[0], None);
+                crate::keymapscreen::hover_slot(row, slot);
+            }
+        }
         // The world map's screen: only the side bar's items are the mouse's here
         // (an item as large as the map is the map, `crate::mapmouse`'s).
         let on_map = map_on();
@@ -1046,6 +1069,38 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                             "menu pointer: click on a value control (its real rect)"
                         );
                     }
+                } else if crate::keymaprow::desc_value()
+                    && let Some((row, _)) = keymap_row_of(item.widget)
+                {
+                    // The row with its keys on the right: each key is an item.
+                    if r.focused != item.widget {
+                        // The owner thread.
+                        focus_native(base, st, r, &item, "click on a mapping row (keys on the right)");
+                    }
+                    // The owner thread; a live item of this look.
+                    let slot = keymap_slot_at(base, &item, x, Some("left click on a row of ours"));
+                    let capturing = crate::keymapscreen::capturing();
+                    let started = match slot {
+                        Some(slot) => !capturing && crate::keymapscreen::click(row, slot),
+                        None => {
+                            crate::keymapscreen::hover_slot(row, Some(0));
+                            false
+                        }
+                    };
+                    if started {
+                        ACCEPTED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if log {
+                        tracing::info!(
+                            item = format_args!("{:#x}", item.widget),
+                            row,
+                            x,
+                            slot = ?slot.map(|s| s + 1),
+                            capturing,
+                            started,
+                            "menu pointer: click on a key-mapping row: on a key = that key's \"press a key\"; on the name = focus only"
+                        );
+                    }
                 } else if let Some((row, found_at)) = keymap_row_of(item.widget) {
                     // A row of the CONTROL SCHEME mapping list (`crate::keymapscreen`):
                     // the title's focus on it, then that page's own click (left half
@@ -1074,6 +1129,42 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                             capturing,
                             started,
                             "menu pointer: click on a key-mapping row: focus natively, then keymapscreen::click (left half = key 1, right half = key 2)"
+                        );
+                    }
+                } else if !on_map && crate::keymapscreen::page_shown() {
+                    // The keyboard page (any layout, any stage) but no row of ours
+                    // found behind the item: the title's focus on it, then the
+                    // page's own click on the row the focus lands on (its next
+                    // update), instead of an accept the row does not take.
+                    let already_focused = r.focused == item.widget;
+                    if !already_focused {
+                        // The owner thread.
+                        focus_native(base, st, r, &item, "click on the keyboard page");
+                    }
+                    let mut fraction = if item.rect[2] > 0.0 { ((x - item.rect[0]) / item.rect[2]).clamp(0.0, 1.0) } else { 0.0 };
+                    // The keys on the right: the key under the cursor (on the
+                    // name: focus only, no "press a key").
+                    let keys_slot = if crate::keymaprow::desc_value() {
+                        // The owner thread; a live item of this look.
+                        Some(keymap_slot_at(base, &item, x, Some("left click, row found by the focus")))
+                    } else {
+                        None
+                    };
+                    if let Some(Some(s)) = keys_slot {
+                        fraction = if s == 0 { 0.0 } else { 1.0 };
+                    }
+                    let capturing = crate::keymapscreen::capturing();
+                    if !capturing && keys_slot != Some(None) {
+                        crate::keymapscreen::click_after_focus(fraction, false, already_focused);
+                    }
+                    keymap_page_miss(item.widget, "left click");
+                    if log {
+                        tracing::info!(
+                            item = format_args!("{:#x}", item.widget),
+                            index = item.index,
+                            fraction,
+                            capturing,
+                            "menu pointer: click on the keyboard page, no row found behind the item: focus natively, then the page clicks the row the focus lands on"
                         );
                     }
                 } else if on_map {
@@ -1196,6 +1287,43 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
             let p = ui_point(&r.canvas, pos);
             let item = p.and_then(|p| r.items.iter().find(|i| ours(i) && contains(&i.rect, p)).copied());
             if let (Some(p), Some(item)) = (p, item)
+                && crate::keymaprow::desc_value()
+                && let Some((row, _)) = keymap_row_of(item.widget)
+            {
+                // The keys on the right: the key under the cursor is cleared;
+                // on the name nothing.
+                if r.focused != item.widget {
+                    // The owner thread; a live item of this look.
+                    focus_native(base, st, r, &item, "right click on a mapping row (keys on the right)");
+                }
+                let slot = keymap_slot_at(base, &item, p[0], Some("right click on a row of ours"));
+                let cleared = slot.is_some_and(|s| crate::keymapscreen::clear_click(row, s));
+                tracing::info!(row, slot = ?slot.map(|s| s + 1), cleared, "menu pointer: right click on a key-mapping row: the key under the cursor cleared");
+            } else if let (Some(p), Some(item)) = (p, item)
+                && crate::keymapscreen::page_shown()
+                && keymap_row_of(item.widget).is_none()
+            {
+                // The keyboard page without a row found behind the item: focus,
+                // then the page clears that key on the row the focus lands on.
+                let already_focused = r.focused == item.widget;
+                if !already_focused {
+                    // The owner thread; a live item of this look.
+                    focus_native(base, st, r, &item, "right click on the keyboard page");
+                }
+                let mut fraction = if item.rect[2] > 0.0 { ((p[0] - item.rect[0]) / item.rect[2]).clamp(0.0, 1.0) } else { 0.0 };
+                let keys_slot = if crate::keymaprow::desc_value() {
+                    Some(keymap_slot_at(base, &item, p[0], Some("right click, row found by the focus")))
+                } else {
+                    None
+                };
+                if let Some(Some(s)) = keys_slot {
+                    fraction = if s == 0 { 0.0 } else { 1.0 };
+                }
+                if keys_slot != Some(None) {
+                    crate::keymapscreen::click_after_focus(fraction, true, already_focused);
+                }
+                keymap_page_miss(item.widget, "right click");
+            } else if let (Some(p), Some(item)) = (p, item)
                 && let Some((row, found_at)) = keymap_row_of(item.widget)
             {
                 if r.focused != item.widget {

@@ -2101,6 +2101,25 @@ fn keys_text_of(i: u32, icons: bool) -> String {
     format!("{}   ·   {}", cells[0], cells[1])
 }
 
+/// The mouse over a row's keys (`crate::menupointer`, keys on the right):
+/// that key is the row's selected one (`None`: over the name, nothing
+/// changes). The row's texts again, live.
+pub(crate) fn hover_slot(row: u32, slot: Option<usize>) {
+    let Some(slot) = slot.filter(|&s| s < 2) else { return };
+    if INERT_TOP.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    if FOCUSED.load(Ordering::Acquire) != i64::from(row) {
+        // The focus moves to that row first (the next update); the key is
+        // chosen once it is there.
+        PENDING_SLOT.store(slot + 1, Ordering::Release);
+        return;
+    }
+    if SELECTED_SLOT.swap(slot, Ordering::AcqRel) != slot {
+        refresh_text(row);
+    }
+}
+
 /// A key chosen by the mouse before its row had the focus (slot + 1; 0 = none).
 static PENDING_SLOT: AtomicUsize = AtomicUsize::new(0);
 
@@ -2314,6 +2333,11 @@ fn refresh_row(i: u32) {
 /// `crate::keymaprow`: back to these rows after a failed step).
 pub(crate) fn request_rebuild() {
     REBUILD.store(true, Ordering::Release);
+}
+
+/// The keyboard page is shown.
+pub(crate) fn page_shown() -> bool {
+    ACTIVE.load(Ordering::Acquire) && TAB_SHOWN.load(Ordering::Acquire)
 }
 
 fn refresh_all() {
@@ -3368,6 +3392,13 @@ unsafe fn sync_restore_hotkey(base: usize, screen: usize) {
     }
 }
 
+/// The menu pointer's look on the focused screen (any thread; a store).
+pub(crate) fn note_ui_widget(widget: usize) {
+    if TAB_SHOWN.load(Ordering::Acquire) {
+        UI_WIDGET.store(widget, Ordering::Release);
+    }
+}
+
 /// A widget of the focused screen (the menu pointer's look: its root nav's
 /// widget), to find the screen's behaviours from.
 static UI_WIDGET: AtomicUsize = AtomicUsize::new(0);
@@ -3438,6 +3469,17 @@ fn find_restore_hotkey(base: usize, _screen: usize) {
             );
         }
     }
+}
+
+/// The menu pointer clicked an item of the page with no row of ours found
+/// behind it: the page's next updates click the row the title's focus lands
+/// on (`fraction` across the row: [`slot_at`]). `already_focused`: the item
+/// clicked had the focus (the row stays the focused one); else only a
+/// change of the focused row counts (an item that is not a row moves no
+/// row's focus, so nothing is clicked).
+pub(crate) fn click_after_focus(fraction: f32, clear: bool, already_focused: bool) {
+    *PENDING_CLICK.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((fraction, clear, Instant::now(), FOCUSED.load(Ordering::Acquire), already_focused));
 }
 
 /// A click (`clear`: right click) asked by the menu pointer on the page

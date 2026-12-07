@@ -786,6 +786,15 @@ pub(crate) unsafe fn adopt_row(row: usize) {
     }
 }
 
+/// The menu pointer's look: the focused item's rect and the top widget's
+/// (any stage; reads nothing).
+pub(crate) fn note_focus_rect(item: [f32; 4], canvas: [f32; 4]) {
+    if !(item[2].is_finite() && canvas[2].is_finite() && item[2] > 0.0 && canvas[2] > 0.0) {
+        return;
+    }
+    *FOCUS_WIDTH.lock().unwrap_or_else(|e| e.into_inner()) = Some((item[2] / canvas[2], Instant::now()));
+}
+
 /// A row of the page: the title's `GeneralInfo` class (our prefab is laid
 /// out on the same class; only the row's type differs).
 pub(crate) fn is_row_vtable(vt: usize) -> bool {

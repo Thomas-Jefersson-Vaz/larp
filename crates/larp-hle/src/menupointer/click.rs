@@ -378,6 +378,147 @@ pub(super) unsafe fn keymap_row_of(widget: u64) -> Option<(u32, u64)> {
 }
 
 
+/// `TXT_Value`'s name (the key-mapping row's keys on the right, prefab
+/// `larp_keymap_valor`), as written and lowered.
+pub(super) const TXT_VALUE_NAMES: [u32; 2] = [crate::keymaprow::hash_exact("TXT_Value"), crate::namehash::joaat("TXT_Value")];
+
+/// The keys' text of a key-mapping row's item (its `TXT_Value` child, sized
+/// to its text: icon 1 · icon 2): its rect.
+///
+/// # Safety
+/// The owner thread (a look), the item live this look: title memory that
+/// no Rust value owns or borrows, read only through the checked [`rd`].
+pub(super) unsafe fn keymap_keys_rect(base: usize, item: u64) -> Option<[f32; 4]> {
+    // SAFETY: `item` and its child widgets (the caller's promise), read
+    // through the checked `rd`; their rects by the title's own function.
+    unsafe {
+        // `TXT_Value` is a child of the row's grid; the list item may wrap the
+        // grid: up to 3 levels down, breadth first.
+        let mut level = vec![item];
+        for _ in 0..3 {
+            let mut next = Vec::new();
+            for w in level {
+                for c in child_widgets(w, 32) {
+                    let name = rd::<u32>(c + WIDGET_NAME);
+                    if TXT_VALUE_NAMES.contains(&name) {
+                        let r = widget_rect(base, c);
+                        if rect_ok(&r) {
+                            return Some(r);
+                        }
+                    }
+                    next.push(c);
+                }
+            }
+            level = next;
+            if level.is_empty() {
+                break;
+            }
+        }
+        None
+    }
+}
+
+/// Where a click lands on a key-mapping row with its keys on the right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeysHit {
+    Key(usize),
+    Name,
+}
+
+/// The measured place of the keys when `TXT_Value`'s rect is not found
+/// (key 1 at ~0.86, key 2 at ~0.96 of the row's width).
+const KEYS_FROM: f32 = 0.80;
+const KEYS_SPLIT: f32 = 0.91;
+
+/// Which key of a key-mapping row is at `x` (the row's keys as two items,
+/// as the reference's two cells): the left half of the keys' text = key 1,
+/// the right half = key 2; left of it = the name. Without the text's rect,
+/// the measured shares of the row. Logged when `what` is given.
+///
+/// # Safety
+/// As [`keymap_keys_rect`].
+pub(super) unsafe fn keymap_hit(base: usize, item: &Item, x: f32, what: Option<&str>) -> KeysHit {
+    // SAFETY: the caller's promise.
+    let found = unsafe { keymap_keys_rect(base, item.widget) };
+    // Only a rect in the row's right part counts (the keys are right-aligned).
+    let rect = found.filter(|r| {
+        r[0] >= item.rect[0] + item.rect[2] * 0.5 && r[0] + r[2] <= item.rect[0] + item.rect[2] + 8.0 && r[2] > 4.0
+    });
+    let fraction = if item.rect[2] > 0.0 { ((x - item.rect[0]) / item.rect[2]).clamp(0.0, 1.0) } else { 0.0 };
+    let hit = match rect {
+        Some(r) if x >= r[0] - 8.0 => KeysHit::Key(usize::from(x >= r[0] + r[2] * 0.5)),
+        Some(_) => KeysHit::Name,
+        None if fraction >= KEYS_SPLIT => KeysHit::Key(1),
+        None if fraction >= KEYS_FROM => KeysHit::Key(0),
+        None => KeysHit::Name,
+    };
+    let Some(what) = what else { return hit };
+    tracing::info!(
+        what,
+        x,
+        fraction,
+        row_rect = ?item.rect,
+        keys_rect = ?rect,
+        keys_rect_found = ?found,
+        hit = ?hit,
+        "menu pointer: keyboard page: the keys' place in the row (TXT_Value's rect, else 0.80-0.91 key 1, 0.91-1 key 2)"
+    );
+    hit
+}
+
+/// [`keymap_hit`] as the key or `None` (on the name).
+///
+/// # Safety
+/// As [`keymap_keys_rect`].
+pub(super) unsafe fn keymap_slot_at(base: usize, item: &Item, x: f32, what: Option<&str>) -> Option<usize> {
+    // SAFETY: the caller's promise.
+    match unsafe { keymap_hit(base, item, x, what) } {
+        KeysHit::Key(s) => Some(s),
+        KeysHit::Name => None,
+    }
+}
+
+/// A click on the keyboard page whose item holds no pointer to a row of
+/// ours: the first few say what the item holds (heap pointers of its first
+/// 0x240 bytes and their first word), to find where the row is.
+///
+/// # Safety
+/// As [`keymap_row_of`].
+pub(super) unsafe fn keymap_page_miss(widget: u64, what: &str) {
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) >= 3 {
+        return;
+    }
+    let base = BASE.load(Ordering::Relaxed) as u64;
+    // SAFETY: `widget` (the caller's promise) and pointers read out of it,
+    // read only through the checked `rd`.
+    let held: Vec<String> = unsafe {
+        (8..0x240u64)
+            .step_by(8)
+            .filter_map(|off| {
+                let p = rd::<u64>(widget + off);
+                if p <= 0x1_0000 || p >> 47 != 0 || p % 8 != 0 {
+                    return None;
+                }
+                let first = rd::<u64>(p);
+                let first = if base != 0 && first >= base && first < base + 0x0b00_0000 {
+                    format!("image+{:#x}", first - base)
+                } else {
+                    format!("{first:#x}")
+                };
+                Some(format!("+{off:#x}={p:#x}({first})"))
+            })
+            .take(40)
+            .collect()
+    };
+    tracing::info!(
+        item = format_args!("{widget:#x}"),
+        what,
+        "menu pointer: keyboard page: no row of ours behind the item (keymapscreen::row_of on the item, the pointers in its first 0x240 bytes and the rows' interfaces); it holds {}",
+        held.join(" ")
+    );
+}
+
 pub(super) static RCLICK_PENDING: AtomicBool = AtomicBool::new(false);
 pub(super) static RCLICK_POS_X: AtomicU32 = AtomicU32::new(0);
 pub(super) static RCLICK_POS_Y: AtomicU32 = AtomicU32::new(0);
