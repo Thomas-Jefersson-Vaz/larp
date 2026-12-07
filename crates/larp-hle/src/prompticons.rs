@@ -1452,6 +1452,12 @@ unsafe extern "C" fn device_event_hook() {
     if bump_prompt_source(seen, now, source_ok) {
         bump_prompt_source_now(now);
     }
+    // The text elements built once (the start screen) lay out again
+    // (`crate::promptrelayout`, `LARP_PROMPT_RELAYOUT`).
+    if seen.is_some_and(|seen| seen != now) && now != NO_DEVICE {
+        crate::promptrelayout::after_device_change(now);
+    }
+    crate::promptrelayout::tick(now);
     if !title_sent && seen.is_none_or(|seen| seen == now) {
         return;
     }
