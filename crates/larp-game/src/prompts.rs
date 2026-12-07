@@ -345,15 +345,27 @@ fn labels_for(
         .iter()
         .map(|&control| match bound {
             Some(bound) => {
-                let mut keys = bound
+                let keys = || {
+                    bound
+                        .iter()
+                        .filter(move |(bound_to, _)| *bound_to == control)
+                        .flat_map(|(_, keys)| keys.iter().copied())
+                };
+                // The preferred key first when bound ([`PREFERRED_KEYS`]: A
+                // names Enter rather than Shift, which the bindings list before
+                // it), with the mouse pictures; without them, as before.
+                let preferred = PREFERRED_KEYS
                     .iter()
-                    .filter(move |(bound_to, _)| *bound_to == control)
-                    .flat_map(|(_, keys)| keys.iter().copied());
+                    .filter(|_| mouse_icons)
+                    .filter(|&&(wanted, key)| wanted == control && keys().any(|bound| bound == key))
+                    .map(|&(_, key)| key);
                 let moved = matches!(
                     control,
                     C::RightStickUp | C::RightStickDown | C::RightStickLeft | C::RightStickRight
                 );
-                keys.find_map(label)
+                preferred
+                    .chain(keys())
+                    .find_map(label)
                     .or_else(|| (mouse_icons && moved).then_some(MOVE_LABEL))
             }
             None => label(fallback_key(control)),
@@ -641,7 +653,8 @@ fn key_param(virtual_key: u8) -> u32 {
     }
 }
 
-/// The key a control's fallback icon shows first when it is among the
+/// The key a control shows first (its key cap with the mouse pictures, its
+/// native fallback icon) when it is among the
 /// control's bound keys: A confirms, so it names Enter rather than Shift
 /// (sprint), which the bindings list before it.
 const PREFERRED_KEYS: &[(PadControl, u8)] = &[(PadControl::A, VK_RETURN)];
@@ -1625,8 +1638,12 @@ mod tests {
             (PadControl::X, vec![0x20]),
             (PadControl::Y, vec![b'5']),
         ];
-        assert_eq!(labels_for(Some(&bound), &[PadControl::A], true), Some(vec!["Shift"]));
+        // A names Enter, its preferred key, though Shift comes first; without
+        // the mouse pictures the first bound key, as before.
+        assert_eq!(labels_for(Some(&bound), &[PadControl::A], true), Some(vec!["\u{21B5}"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::A], false), Some(vec!["Shift"]));
+        let shift_only = vec![(PadControl::A, vec![0x10])];
+        assert_eq!(labels_for(Some(&shift_only), &[PadControl::A], true), Some(vec!["Shift"]));
         // The left mouse button: its picture, or its name without pictures.
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger], true), Some(vec!["\u{E100}"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger], false), Some(vec!["LMB"]));
