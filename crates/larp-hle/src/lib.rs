@@ -49,6 +49,7 @@ pub mod menucursor;
 pub mod memcheck;
 pub mod settings;
 pub mod menumappings;
+pub mod menupointer;
 pub mod inputrules;
 pub mod vehicle;
 pub mod playerstate;
