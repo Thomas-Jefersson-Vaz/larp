@@ -1741,13 +1741,32 @@ mod host {
         down.into_iter()
             .map(|vk| KeyState {
                 // SAFETY: plain query.
-                scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+                scan_code: extended_scan(vk, unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }),
                 virtual_key: vk,
                 // shortcut: no characters (code point 0);
                 // the title reads scan codes and virtual keys only.
                 ..Default::default()
             })
             .collect()
+    }
+
+    /// With the native keyboard (`LARP_NATIVE_KBM=1`; otherwise the scan code
+    /// as `MapVirtualKeyW` gives it), the scan code with the `0xE0` prefix for
+    /// the keys that only exist extended (the arrows, Insert/Delete, Home/End,
+    /// Page Up/Down, the right Ctrl/Alt, the Windows keys, Apps, Numpad /).
+    /// `MapVirtualKeyW` gives the arrows and the block above them without it
+    /// (the numeric keypad's scan codes), and the title's keyboard (`0x43a1f60`,
+    /// build 1.0.2.1) makes a virtual key 0x21..0x2e whose scan code lacks the
+    /// prefix (`0x43a20a0`: `(scan & 0xe000) == 0xe000`) into the keypad's
+    /// key: the arrows reached the mapper as `KEY_NUMPAD8/2/4/6`. Enter keeps
+    /// the main Enter's code (extended it would be `KEY_NUMPADENTER`).
+    pub(super) fn extended_scan(vk: u8, scan: u32) -> u32 {
+        let extended = matches!(vk, 0x21..=0x28 | 0x2d | 0x2e | 0x5b..=0x5d | 0x6f | 0xa3 | 0xa5);
+        if extended && scan & 0xff != 0 && crate::nativekbm::requested() {
+            0xe000 | (scan & 0xff)
+        } else {
+            scan
+        }
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
@@ -1760,6 +1779,16 @@ mod host {
         }
     }
 
+    /// With the native keyboard off (`LARP_NATIVE_KBM` unset, as in the
+    /// tests and on main) the scan code is `MapVirtualKeyW`'s, unchanged.
+    #[cfg(test)]
+    #[test]
+    fn the_scan_code_is_unchanged_without_the_native_keyboard() {
+        // Arrows, Insert, Delete, a Windows key, Numpad /, right Ctrl/Alt, a letter.
+        for vk in [0x25u8, 0x26, 0x27, 0x28, 0x2d, 0x2e, 0x5b, 0x6f, 0xa3, 0xa5, 0x41] {
+            assert_eq!(extended_scan(vk, 0x4b), 0x4b, "{vk:#x}");
+        }
+    }
 }
 
 /// `LARP_TRAINER=1` (off by default): a page shared with a mod menu running inside the title

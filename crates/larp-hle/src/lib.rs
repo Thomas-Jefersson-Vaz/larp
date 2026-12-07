@@ -39,6 +39,8 @@ pub mod rainrange;
 pub mod keymap;
 pub mod namehash;
 pub mod runtime;
+pub mod input_state;
+pub mod nativekbm;
 pub mod mapmouse;
 pub mod memcheck;
 pub mod settings;

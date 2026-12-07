@@ -1,10 +1,10 @@
 //! The switches of the native input path, resolved together by one pure
 //! function, so that no combination installs only part of the path.
 //!
-//! This module reads no environment and nothing calls it yet: the part that
-//! adds the native keyboard device reads the switches (and documents them)
-//! and asks [`resolve`]. The rows for parts that arrive later are resolved
-//! now too, which keeps the matrix whole and testable in one place:
+//! [`gates`] reads the switches once (`larp_core::switch`; [`asked_from_env`])
+//! and resolves them with [`resolve`], a pure function; every install asks
+//! [`gates`]. The rows for parts that arrive later are resolved too, which
+//! keeps the matrix whole and testable in one place:
 //!
 //! - `LARP_NATIVE_KBM`: the engine's keyboard+mouse device attached to the
 //!   title's mapper (`crate::nativekbm`). Needs nothing.
@@ -35,7 +35,11 @@
 //! The virtual pad's keyboard binds (the legacy path) go off only once the
 //! keys really reach the mapper by action ([`pad_keys_off`]).
 
-/// The switches as asked (the caller reads them).
+use std::sync::LazyLock;
+
+use larp_core::switch::{on, tri};
+
+/// The switches as asked ([`asked_from_env`] reads them).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Asked {
     pub kbm: bool,
@@ -128,6 +132,43 @@ pub fn resolve(asked: &Asked) -> (Gates, Vec<String>) {
 /// the device in a mapper slot, and `LARP_LEGACY_PAD_KEYS` not asked for.
 pub fn pad_keys_off(keymap: bool, injected: bool, attached: bool, legacy: bool) -> bool {
     keymap && injected && attached && !legacy
+}
+
+/// The environment's switches.
+pub fn asked_from_env() -> Asked {
+    Asked {
+        kbm: on("LARP_NATIVE_KBM"),
+        kbm_mouse: tri("LARP_NATIVE_KBM_MOUSE"),
+        keymap: on("LARP_NATIVE_KEYMAP"),
+        mouse_look: on("LARP_NATIVE_MOUSE_LOOK"),
+        menu_mappings: on("LARP_MENU_MAPPINGS"),
+        mouse_camera_direct: crate::mousehook::direct_camera_asked(on("LARP_NATIVE_MOUSE_LOOK")),
+        flight_mouse: tri("LARP_NATIVE_FLIGHT_MOUSE"),
+    }
+}
+
+static GATES: LazyLock<Gates> = LazyLock::new(|| {
+    let asked = asked_from_env();
+    let (gates, warnings) = resolve(&asked);
+    for warning in &warnings {
+        tracing::warn!("input gates: {warning}");
+    }
+    tracing::info!(
+        kbm = gates.kbm,
+        kbm_mouse = gates.kbm_mouse,
+        keymap = gates.keymap,
+        menu_mappings = gates.menu_mappings,
+        mouse_look = gates.mouse_look,
+        flight_mouse = gates.flight_mouse,
+        turned_off = warnings.len(),
+        "input gates: the native input path's switches, resolved together (a switch without what it needs is off as a whole)"
+    );
+    gates
+});
+
+/// The gates of this run (read and resolved once).
+pub fn gates() -> &'static Gates {
+    &GATES
 }
 
 #[cfg(test)]
