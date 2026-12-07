@@ -76,8 +76,9 @@
 //! under the same licence.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
 
 use larp_loader::callhook;
@@ -88,6 +89,8 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 pub mod ui;
 use ui::*;
+mod hover;
+use hover::*;
 
 const PREFERRED: usize = 0x1_4000_0000;
 
@@ -282,8 +285,16 @@ struct State {
     seen: Vec<RootSeen>,
     focus_logged: u64,
     action_lines: u32,
+    /// The item whose highlight we took off (mouse off every item), if any.
+    dimmed: u64,
+    /// The item we set hovered (`0x2a2fb80`), if any.
+    hovered: u64,
     /// The last non-zero focused item; the moves already looked at; the last cursor line.
     last_focus: u64,
+    /// The item the cursor stands for (changes on real moves only).
+    pointer: u64,
+    moves_seen: u64,
+    cursor_logged: (u64, u64, u64, u64),
 }
 
 impl State {
@@ -292,7 +303,12 @@ impl State {
             seen: Vec::new(),
             focus_logged: 0,
             action_lines: 0,
+            dimmed: 0,
+            hovered: 0,
             last_focus: 0,
+            pointer: 0,
+            moves_seen: 0,
+            cursor_logged: (0, 0, 0, 0),
         }
     }
 
@@ -379,6 +395,8 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
     unsafe {
         let now = now_us();
         if !menu_shown() {
+            st.dimmed = 0;
+            st.hovered = 0;
             return;
         }
         // At most one look per root every ~8 ms.
@@ -427,7 +445,17 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
         }
         let focus = if r.focused != 0 { r.focused } else { st.last_focus };
         if focus != st.focus_logged {
+            if st.focus_logged != 0
+                && now.saturating_sub(LAST_STEP_US.load(Ordering::Relaxed)) > STEP_WAIT_US
+                && !HOVER_SUSPENDED.load(Ordering::Relaxed)
+            {
+                suspend_hover("keys or pad moved the focus");
+            }
             st.focus_logged = focus;
+            if st.dimmed != 0 && st.dimmed != focus {
+                // The keys moved the focus: the title lit the new item itself.
+                st.dimmed = 0;
+            }
             if let Some(i) = r.items.iter().find(|i| i.widget == focus)
                 && st.line()
             {
@@ -443,11 +471,195 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
             }
         }
         if !menu_on() {
+            // F10 menu, world map or captured mouse: nothing of ours stays lit.
+            if FROM_FRAME.with(Cell::get) && (st.hovered != 0 || st.dimmed != 0) {
+                for i in &r.items {
+                    // SAFETY: the owner thread; live items of this look.
+                    if i.widget == st.hovered && hover_byte(base, i.widget).is_some_and(|b| b != 0) {
+                        // SAFETY: as above.
+                        set_hovered(base, i.widget, false);
+                    }
+                    if i.widget == st.dimmed && i.widget == focus {
+                        // SAFETY: as above.
+                        highlight(base, i.widget, true);
+                    }
+                }
+                st.hovered = 0;
+                st.pointer = 0;
+                st.dimmed = 0;
+            }
             return;
         }
         // Changes only from the UI's per-frame update (its owner thread) once it runs.
         if frame_live() && !FROM_FRAME.with(Cell::get) {
             return;
+        }
+        // The cursor manager the title lost (the PC build of the same UI `4df57c`), every frame: one
+        // highlight, where the mouse is. On a real move onto another item the
+        // focus goes there (`0x232ed00`, `0x232e8a0` between panels) and the hover
+        // with it (`Widget::SetHovered` `0x2a2fb80`); on no item, no hover and the
+        // focused item's focus visual off (`0x230b540`, the nav keeps its index);
+        // keys / pad / wheel take the focus back (hover off until the mouse moves).
+        let pos = [f32::from_bits(POS_X.load(Ordering::Relaxed)), f32::from_bits(POS_Y.load(Ordering::Relaxed))];
+        let hit_item = ui_point(&r.canvas, pos).and_then(|p| r.items.iter().find(|i| contains(&i.rect, p)).copied());
+        let hit = hit_item.map_or(0, |i| i.widget);
+        let moves = MOVES.load(Ordering::Relaxed);
+        let moved = moves != st.moves_seen;
+        st.moves_seen = moves;
+        let suspended = HOVER_SUSPENDED.load(Ordering::Relaxed);
+        if moved
+            && !suspended
+            && let Some(item) = hit_item
+            && item.widget != focus
+        {
+            let cause = "hover";
+            // SAFETY: the owner thread; a live item of this look.
+            if focus_native(base, st, r, &item, cause) {
+                note_latency(now_us().saturating_sub(MOVE_US.load(Ordering::Relaxed)));
+            }
+        }
+        let focus = {
+            // SAFETY: the owner thread (the focus after our change).
+            let f = focused_widget(base, root);
+            if f != 0 {
+                st.last_focus = f;
+                f
+            } else {
+                st.last_focus
+            }
+        };
+        st.focus_logged = focus;
+        // The item the cursor stands for: changes only on a real move (a list
+        // that scrolls under a still mouse does not move the hover or the focus).
+        if moved || suspended || !r.items.iter().any(|i| i.widget == st.pointer) {
+            st.pointer = if suspended { 0 } else { hit };
+        }
+        let pointer = st.pointer;
+        // Hover: only the pointer item (`0x2a2fb80`); every other item of the
+        // screen read back hovered (`+0x1c0`) is turned off (recycled rows of a
+        // scrolled list keep what they had).
+        // Every row widget of the screen's lists, also the ones scrolled out or
+        // recycled (a scrolled list keeps rows lit that our focusable items do not
+        // list): the children of each leaf nav's widget.
+        let mut rows: Vec<u64> = r.items.iter().map(|i| i.widget).collect();
+        {
+            let mut leaves: Vec<u64> = r.items.iter().map(|i| i.leaf).collect();
+            leaves.sort_unstable();
+            leaves.dedup();
+            for leaf in leaves {
+                if let Some(w) = nav_widget(leaf) {
+                    // SAFETY: the owner thread; a live leaf's widget.
+                    for c in widget_children(base, w) {
+                        if !rows.contains(&c) {
+                            rows.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        let mut hover_fixed = 0usize;
+        for &row in &rows {
+            // SAFETY: the owner thread; live row widgets of this look.
+            let Some(byte) = hover_byte(base, row) else {
+                // Not of the class with the hover bytes: never touched.
+                CLASS_SKIPS.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            let on = byte != 0;
+            if row == pointer {
+                if !on {
+                    // SAFETY: as above.
+                    set_hovered(base, row, true);
+                    HOVER_SETS.fetch_add(1, Ordering::Relaxed);
+                }
+            } else if on {
+                // SAFETY: as above.
+                set_hovered(base, row, false);
+                hover_fixed += 1;
+            }
+        }
+        st.hovered = pointer;
+        // The focus visual: off while the pointer is on no item (mouse in use),
+        // back when it returns onto that item or the keys take over. While the
+        // mouse is in use, an item other than the focused one whose focus state
+        // reads on gets the title's "lost the focus" (one highlight).
+        // (Not on the world map: the mouse on the map is the map's, the side
+        // bar keeps the focus visual the title gave it.)
+        if !suspended && pointer == 0 && st.dimmed == 0 && focus != 0 && r.items.iter().any(|i| i.widget == focus) {
+            // SAFETY: the owner thread; a live item of this look.
+            highlight(base, focus, false);
+            st.dimmed = focus;
+            DIMS.fetch_add(1, Ordering::Relaxed);
+        } else if st.dimmed != 0 && (pointer != 0 || suspended) {
+            let dimmed = st.dimmed;
+            st.dimmed = 0;
+            if dimmed == focus && r.items.iter().any(|i| i.widget == dimmed) {
+                // SAFETY: as above.
+                highlight(base, dimmed, true);
+            }
+        }
+        // One focus visual, always (wheel and keys too): every row other than the
+        // focused one that reads focused gets the title's "lost the focus"; the
+        // focused row reads focused unless we dimmed it (mouse on no item). In a
+        // scrolled list `0x232ed00` / the title's own moves leave the old row lit
+        // (nativo10: lit_focus=5,6,7 after three wheel steps).
+        let mut focus_fixed = 0usize;
+        for &row in &rows {
+            // SAFETY: the owner thread; live row widgets of this look.
+            let (keeps, state, behaviour) = focus_state(base, row);
+            if !keeps && behaviour == 0 {
+                // Neither the widget class with the focus byte nor a focus behaviour: never touched.
+                CLASS_SKIPS.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let lit = state == 1;
+            if row == focus {
+                if !lit && st.dimmed == 0 {
+                    // SAFETY: as above.
+                    highlight(base, row, true);
+                    focus_fixed += 1;
+                }
+            } else if lit {
+                // SAFETY: as above.
+                highlight(base, row, false);
+                focus_fixed += 1;
+            }
+        }
+        // What the frame decided, when it changes (limited), with every item read
+        // back lit: focus state (+0x40 / widget +0x1c1), hover (+0x1c0, +0x41).
+        let state = (hit, focus, st.hovered, st.dimmed);
+        if state != st.cursor_logged || hover_fixed != 0 || focus_fixed != 0 {
+            st.cursor_logged = state;
+            static LINES: AtomicU32 = AtomicU32::new(0);
+            if LINES.fetch_add(1, Ordering::Relaxed) < 400 {
+                let index = |w: u64| r.items.iter().find(|i| i.widget == w).map_or(-1, |i| i.index as i64);
+                let mut lit_focus = Vec::new();
+                let mut lit_hover = Vec::new();
+                for i in &r.items {
+                    // SAFETY: the owner thread; reads of live items.
+                    let (fs, (h1, h2)) = (focus_state(base, i.widget).1, hover_bytes(base, i.widget));
+                    if fs == 1 {
+                        lit_focus.push(i.index.to_string());
+                    }
+                    if h1 == 1 || h2 == 1 {
+                        lit_hover.push(i.index.to_string());
+                    }
+                }
+                tracing::info!(
+                    under_mouse = index(hit),
+                    pointer = index(pointer),
+                    focused = index(focus),
+                    hovered = index(st.hovered),
+                    focus_visual_off = index(st.dimmed),
+                    lit_focus = %lit_focus.join(","),
+                    lit_hover = %lit_hover.join(","),
+                    hover_fixed,
+                    focus_fixed,
+                    suspended,
+                    thread,
+                    "menu pointer: cursor (item indexes; lit_* = every item read back on; *_fixed = turned off by us this frame)"
+                );
+            }
         }
     }
 }
@@ -648,9 +860,19 @@ fn summary() {
         frame_thread = LAST_FRAME_THREAD.load(Ordering::Relaxed),
         nav_events_on_frame_thread = NAV_SAME_THREAD.swap(0, Ordering::Relaxed),
         nav_events_on_other_threads = NAV_OTHER_THREAD.swap(0, Ordering::Relaxed),
+        hover_sets = HOVER_SETS.swap(0, Ordering::Relaxed),
+        skipped_by_class = CLASS_SKIPS.swap(0, Ordering::Relaxed),
         unreadable_reads = UNREADABLE.swap(0, Ordering::Relaxed),
         not_widgets = NOT_WIDGET.swap(0, Ordering::Relaxed),
         bad_behaviour_lists = BAD_BEHAVIOURS.swap(0, Ordering::Relaxed),
+        native_focus = NATIVE_FOCUS.swap(0, Ordering::Relaxed),
+        native_refused = NATIVE_REFUSED.swap(0, Ordering::Relaxed),
+        branch_drops = BRANCH_DROPS.swap(0, Ordering::Relaxed),
+        hover_latency_ms = %{
+            let (p50, p95, n) = take_latency();
+            format!("p50={p50} p95={p95} n={n}")
+        },
+        highlight_off = DIMS.swap(0, Ordering::Relaxed),
         "menu pointer: the last ~5 s"
     );
 }
@@ -777,6 +999,25 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, _wparam: usize, lparam: isize
             if let Some([nx, ny]) = client_norm(hwnd, x, y) {
                 POS_X.store(nx.to_bits(), Ordering::Relaxed);
                 POS_Y.store(ny.to_bits(), Ordering::Relaxed);
+                if menu_on() {
+                    // Only a real move (a few pixels from the last one used)
+                    // retargets the hover; it also resumes it after wheel/keys.
+                    let packed = ANCHOR.load(Ordering::Relaxed);
+                    let (ax, ay) = ((packed >> 32) as i32, packed as u32 as i32);
+                    let real = packed == u64::MAX
+                        || (x - ax).abs() >= MOVE_THRESHOLD_PX
+                        || (y - ay).abs() >= MOVE_THRESHOLD_PX;
+                    if real {
+                        ANCHOR.store(((x as u32 as u64) << 32) | u64::from(y as u32), Ordering::Relaxed);
+                        if HOVER_SUSPENDED.swap(false, Ordering::Relaxed) {
+                            static LINES: AtomicU32 = AtomicU32::new(0);
+                            if LINES.fetch_add(1, Ordering::Relaxed) < 20 {
+                                tracing::info!("menu pointer: hover resumed by mouse move");
+                            }
+                        }
+                        mouse_moved([nx, ny]);
+                    }
+                }
             }
         }
         _ => {}
@@ -841,14 +1082,19 @@ pub unsafe fn install(base: usize) {
             && bytes_match(base, NAV_STEP_BYTES_AT, &NAV_STEP_BYTES_CODE)
             && bytes_match(base, NAV_STEP_TYPE_CMP, &NAV_STEP_TYPE_CMP_CODE)
             && bytes_match(base, STEP_MESSAGE_TYPE_ID, &STEP_MESSAGE_TYPE.to_le_bytes())
+            && bytes_match(base, DROP_BRANCH, &DROP_BRANCH_CODE)
+            && bytes_match(base, SET_HOVERED, &SET_HOVERED_CODE)
             && bytes_match(base, SEL_TYPE_READ, &SEL_TYPE_READ_CODE)
             && bytes_match(base, TAB_TYPE_READ, &TAB_TYPE_READ_CODE)
             && bytes_match(base, RANGED_TYPE_READ, &RANGED_TYPE_READ_CODE)
             && bytes_match(base, CONTROL_TYPE_READ, &CONTROL_TYPE_READ_CODE)
             && bytes_match(base, ADJ_TYPE_READ, &ADJ_TYPE_READ_CODE)
             && bytes_match(base, RANGED_STEP, &RANGED_STEP_CODE)
+            && bytes_match(base, ITEM_UNFOCUSED, &ITEM_UNFOCUSED_CODE)
+            && bytes_match(base, ITEM_FOCUSED, &ITEM_FOCUSED_CODE)
             && bytes_match(base, FOCUS_TYPE_READ, &FOCUS_TYPE_READ_CODE)
             && bytes_match(base, BEHAVIOUR_FIND, &BEHAVIOUR_FIND_CODE)
+            && bytes_match(base, ITEM_KEEPS_FOCUS, &ITEM_KEEPS_FOCUS_CODE)
             && bytes_match(base, WIDGET_RECT, &WIDGET_RECT_CODE)
             && bytes_match(base, WIDGET_CHILDREN, &WIDGET_CHILDREN_CODE)
             && bytes_match(base, WIDGET_FOCUSABLE, &WIDGET_FOCUSABLE_CODE)
