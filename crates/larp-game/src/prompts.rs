@@ -26,6 +26,8 @@ mod font;
 #[cfg(windows)]
 pub mod hook;
 mod playstation;
+#[cfg_attr(not(test), expect(dead_code, reason = "its first caller is the next part: the key and mouse icons drawn into the movie"))]
+mod native;
 
 /// What the icon movie's button pictures become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
