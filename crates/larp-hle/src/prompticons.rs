@@ -228,6 +228,144 @@ static ORIGINAL_FIRST_BINDING: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_BINDINGS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+// ---------------------------------------------------------------------------
+// The stick minigames' HUD: the
+// panels of the singleton `[0x9e24dd8]` (`0x2271e70`, `0x2272000`,
+// `0x22722a0`) set their stick icon with `0x2271c80(hud, dl = slot, r8d =
+// icon)`, `icon = 0x11 + 9 * b`: 17 the left stick, 26 the right stick, a
+// number fixed in the code that goes through no action nor source, so the
+// prompts' hooks above never see it. With the keyboard and mouse in use and
+// a stick minigame whose right-stick axes take the mouse on
+// (`crate::contextprobe::mouse_axis_context_listed`), 26 becomes the movie's
+// own mouse picture (`Main_Button_0x20a`, `MOUSE_X`'s), and 17 the combined
+// icon of the keys the key table gives the left stick's actions in the
+// context on (WASD by default), when the movie has it.
+// ---------------------------------------------------------------------------
+
+/// `0x2271c80`: `movzx eax, dl; lea rax, [rax + rax*2]; shl eax, 4; mov
+/// [rcx + rax + 0x1a8], r8d; mov dword [rcx + rax + 0x1d4], 0; jmp
+/// 0x5727160` (a leaf; the tail call reads only `rcx`).
+const STICK_HUD_ICON: usize = 0x0227_1c80;
+/// The first four instructions (18 bytes, no branch nor RIP-relative operand).
+const STICK_HUD_ICON_PROLOGUE: [u8; 18] = [
+    0x0f, 0xb6, 0xc2, 0x48, 0x8d, 0x04, 0x40, 0xc1, 0xe0, 0x04, 0x44, 0x89, 0x84, 0x01, 0xa8, 0x01, 0x00, 0x00,
+];
+/// The whole function, the tail jump included.
+const STICK_HUD_ICON_CODE: [u8; 0x22] = [
+    0x0f, 0xb6, 0xc2, 0x48, 0x8d, 0x04, 0x40, 0xc1, 0xe0, 0x04, 0x44, 0x89, 0x84, 0x01, 0xa8, 0x01, 0x00, 0x00,
+    0xc7, 0x84, 0x01, 0xd4, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe9, 0xbe, 0x54, 0x4b, 0x03,
+];
+/// The left and the right stick's icon numbers (`0x11 + 9 * b`).
+const LEFT_STICK_ICON: u32 = 17;
+const RIGHT_STICK_ICON: u32 = 26;
+/// `MOUSE_X`, whose native picture is the mouse moving.
+const MOUSE_X_SOURCE: u32 = 0x100a;
+static ORIGINAL_STICK_HUD: AtomicUsize = AtomicUsize::new(0);
+static STICK_HUD_SWAPS: AtomicU64 = AtomicU64::new(0);
+/// Calls of the setter so far, and how many are logged one by one.
+static STICK_HUD_CALLS: AtomicU64 = AtomicU64::new(0);
+const STICK_HUD_CALL_LINES: u64 = 64;
+/// A mouse-axes context asked for this recently counts for the HUD.
+const STICK_HUD_ASKED_US: u64 = 250_000;
+
+type StickHudFn = unsafe extern "C" fn(usize, u32, u32, usize) -> u64;
+
+/// In place of `0x2271c80`: the right stick's icon becomes the mouse's while
+/// the mouse drives the minigame's stick, then the title's function.
+unsafe extern "C" fn stick_hud_icon_hook(hud: usize, slot: u32, icon: u32, r9: usize) -> u64 {
+    let mut given = icon;
+    // A mouse-axes minigame is on (slot top at the tick or the title's
+    // list), or was just asked for: the HUD may be set up in the frame of the
+    // request, before the next tick (measured: no swap with "listed" only).
+    let listed = crate::contextprobe::mouse_axis_context_listed() == Some(true);
+    let asked = crate::contextprobe::mouse_axis_context_asked(STICK_HUD_ASKED_US);
+    let kbm = keyboard_in_use();
+    let mouse = larp_game::prompts::native_number(MOUSE_X_SOURCE);
+    if icon == RIGHT_STICK_ICON
+        && (listed || asked != 0)
+        && kbm
+        && let Some(mouse) = mouse
+    {
+        given = mouse;
+        STICK_HUD_SWAPS.fetch_add(1, Ordering::Relaxed);
+    }
+    // The left stick (`0x2272000` slot 0 of the two-stick lockpick
+    // `D8F9E406`, the `E6D44067` minigame's panel): the combined icon of the
+    // keys the key table gives the left stick's actions of the context on
+    // (measured: WASD = `0x303` by default,
+    // a remapped stick its own combined icon). No mouse context needed.
+    let mut stick_context = 0u32;
+    if icon == LEFT_STICK_ICON && kbm {
+        let bindings = crate::keymap::bindings();
+        for context in crate::contextprobe::contexts_now(STICK_HUD_ASKED_US) {
+            if let Some(keys) = stick_keys(&bindings, context, true)
+                && let Some((number, combo)) = native_combo(&keys)
+                && combo.len() == 4
+            {
+                given = number;
+                stick_context = context;
+                STICK_HUD_SWAPS.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+        }
+    }
+    // The first calls, always (what the title asks for and why we did or did
+    // not swap): the swap's conditions are measured, not assumed. Icon 17
+    // (the left stick) is logged only: its picture is not proven.
+    if STICK_HUD_CALLS.fetch_add(1, Ordering::Relaxed) < STICK_HUD_CALL_LINES {
+        tracing::info!(
+            slot = slot & 0xff,
+            icon,
+            given = format_args!("{given:#x}"),
+            swapped = given != icon,
+            mouse_axis_listed = listed,
+            mouse_axis_asked = %crate::contextprobe::context_label(asked),
+            keyboard_in_use = kbm,
+            native_mouse_icon = ?mouse,
+            left_stick_context = %crate::contextprobe::context_label(stick_context),
+            shows = %native_icon_text(given),
+            position_context = %crate::contextprobe::context_label(crate::contextprobe::position_axis_context()),
+            swaps = STICK_HUD_SWAPS.load(Ordering::Relaxed),
+            frame = larp_gpu::frame::current(),
+            "prompt icons: stick minigame HUD setter 0x2271c80 called (17 = left stick -> the combined icon of its keys in the context on; 26 = right stick -> 0x20a the mouse while a mouse-axes minigame is on or asked in the last 250 ms; keyboard in use)"
+        );
+    }
+    let original = ORIGINAL_STICK_HUD.load(Ordering::Acquire);
+    // SAFETY: the detour stored the copy before the hook could be reached;
+    // the title's own arguments, only the icon number changed.
+    unsafe { std::mem::transmute::<usize, StickHudFn>(original)(hud, slot, given, r9) }
+}
+
+/// Places the stick HUD's hook (after the prompts' hooks).
+///
+/// # Safety
+/// `base` is the mapped title image and no title thread runs yet.
+unsafe fn install_stick_hud(base: usize) {
+    if !bytes_match(base, STICK_HUD_ICON, &STICK_HUD_ICON_CODE) {
+        tracing::warn!(
+            at = format_args!("{:#x}", PREFERRED + STICK_HUD_ICON),
+            "prompt icons: not build 1.0.2.1's 0x2271c80: the stick minigames keep the pad's stick icons"
+        );
+        return;
+    }
+    // SAFETY: the caller's promise; whole instructions without branches or
+    // RIP-relative operands at the function's entry; nothing jumps inside.
+    match unsafe {
+        larp_loader::detour(
+            base + STICK_HUD_ICON,
+            &STICK_HUD_ICON_PROLOGUE,
+            &[],
+            stick_hud_icon_hook as *const () as usize,
+            &ORIGINAL_STICK_HUD,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            at = format_args!("{:#x}", PREFERRED + STICK_HUD_ICON),
+            "prompt icons: stick minigame HUD hook placed: icon 26 (right stick) -> 0x20a (the mouse) while a mouse-axes minigame is on and the keyboard is in use"
+        ),
+        Err(e) => tracing::warn!(error = %e, "prompt icons: the stick minigame HUD hook was not placed"),
+    }
+}
 /// The host had a pad (XInput or PlayStation) when the hook was placed.
 static HOST_PAD: AtomicBool = AtomicBool::new(false);
 
@@ -1308,6 +1446,8 @@ pub unsafe fn install(base: usize) {
         }
     }
     ACTIVE.store(true, Ordering::Release);
+    // SAFETY: the caller's promise.
+    unsafe { install_stick_hud(base) };
     tracing::info!(
         pair_icons = format_args!("{:#x}", PREFERRED + PAIR_ICONS),
         sources = format_args!("{:#x}", PREFERRED + SOURCES),
@@ -1325,6 +1465,19 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::is_key_or_mouse;
+
+    /// The stick minigames' left stick is WASD in the default table (the
+    /// two-stick lockpick and the `E6D44067` minigame), the order of a
+    /// combined icon; a context without four keys gives none.
+    #[test]
+    fn the_minigames_left_stick_keys_are_wasd() {
+        let bindings = crate::keymap::bindings();
+        let wasd = Some(vec![0x57, 0x41, 0x53, 0x44]);
+        for context in [0xd8f9_e406, 0xe6d4_4067, 0xa123_9f2b] {
+            assert_eq!(super::stick_keys(&bindings, context, true), wasd, "{context:#x}");
+        }
+        assert_eq!(super::stick_keys(&bindings, 0xf4fd_c93b, true), None);
+    }
 
     #[test]
     fn keys_and_mouse_sources_are_told_from_the_pad_and_the_cursor() {
