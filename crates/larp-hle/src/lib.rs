@@ -52,6 +52,7 @@ pub mod menumappings;
 pub mod menupointer;
 pub mod inputrules;
 pub mod vehicle;
+pub mod vtslot;
 pub mod playerstate;
 pub mod promptroute;
 pub mod actionnames;

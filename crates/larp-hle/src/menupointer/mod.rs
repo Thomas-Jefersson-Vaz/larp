@@ -1,14 +1,956 @@
-//! The title's UI tree, read for the mouse on the title's list menus (pause
-//! menu, start screens), build 1.0.2.1 (RVAs from the preferred base
-//! `0x140000000`). [`ui`] has checked reads of the widgets, the screens'
-//! navigation behaviours, their items and rects. Nothing here hooks the
-//! title: the mouse on the menus' items (`LARP_MENU_POINTER`) builds on it.
+//! The mouse on the title's list menus (pause menu, start screens), build
+//! 1.0.2.1 (RVAs from the preferred base `0x140000000`). `LARP_MENU_POINTER`:
+//! `1` (default when `LARP_MENU_CURSOR=1`) acts, `0` is off.
 //!
-//! Read from the 1.0.2.1 binary (`uiScreenNavigationBehavior`, vtable
-//! `0x1461b9f10`, 0x1b8 bytes): see [`ui`].
+//! Why: a test run showed the menus have only focus behaviours
+//! (`uiScreenFocusable/Selectable/NavigationBehavior`), no cursor ones, so
+//! `INPUT_CURSOR_*` (`crate::menumappings`) moves nothing. While a menu with
+//! the cursor actions is on (`crate::contextprobe::cursor_context_active`),
+//! the mouse is let go and not on the world map (`crate::mapmouse` owns it)
+//! and the `F10` menu is closed, this module:
+//! - no input is simulated (no pad pulses): everything goes through the
+//!   title's functions, inside the title's own calls of the screen's
+//!   navigation ("looks");
+//! - hover: the focusable item under the mouse (against the last look's
+//!   rects; only a real move of a few pixels retargets it) gets the focus at
+//!   the next look: same nav, the title's `0x232ed00(nav, centre)`; another
+//!   nav (panel), first the branch that had the focus under the common parent
+//!   loses it (`0x232e8a0`, what the D-pad's move between panels does), then
+//!   `0x232ed00`. (`0x232ed00` alone between panels left two or three items
+//!   lit.)
+//! - mouse on no item: the focused item gets the title's "lost the focus"
+//!   message (`0x230b540(item, 0)`; the nav's index stays) and "got the
+//!   focus" (`0x230b790`) when the mouse is back on it. In a test run the
+//!   item stayed lit: the visual is read elsewhere; the dumps log the focus
+//!   behaviour's bytes per item (the PC build of the same UI: `uiScreenFocusableBehavior +0x20` bit
+//!   `0x100` = hover) to find it.
+//! - per frame: the looks run in the UI's per-frame update (`0x31f560`,
+//!   after its queue drain `0x31f670`: owner thread, data store locked);
+//!   hover = `Widget::SetHovered` (`0x2a2fb80`) on the item under the mouse,
+//!   the cursor manager the title lost (the PC build of the same UI `4df57c`), rebuilt here;
 //!
-//! Ported from Darner (GPL-3.0, TrustNo1, git.gtahub.st/trustno1/Darner,
-//! release v2026.12.04.01), as `crate::mapmouse`; this module is under the
-//! same licence.
+//! Read from the 1.0.2.1 binary for this module (`uiScreenNavigationBehavior`,
+//! vtable `0x1461b9f10`, 0x1b8 bytes):
+//! - `+0x30` widget holder (widget = `[holder + 0x10]`, `0x1530dc70`),
+//!   `+0x3c` active byte, `+0x60`/`+0x68` (u16) child navigation behaviours
+//!   (registered by `0x232fc80`), `+0x70` parent navigation, `+0x78` focus
+//!   state (`0x230b6e0` sets it; `+0x150`/`+0x154` its two indices),
+//!   `+0x159` bit 4 "items are the widget's children", `+0x19c`/`+0x1a0`
+//!   grid indices (`0x232e8f0`/`0x232e910`), `+0x1a8` must be non-zero for
+//!   `0x232ed00` to focus in a leaf, `+0x1b1` "has the focus" (`0x232e930`).
+//! - `0x232ed00(nav, &point)`: for a nav with child navs, the child whose
+//!   widget's centre is nearest the point (recursing into it); for a leaf,
+//!   the nearest focusable child widget (`0x2a295e0` = widget `vt+0x330`
+//!   walks the children with a functor `{ctx, fn, 0x1422e66b0, 0x140004380}`,
+//!   `fn(ctx, child)`, 1 = stop), then sets the focus (`0x230b6e0`), the
+//!   indices, the "has focus" byte and tells the parents (`0x232e720`).
+//!   Focusable: `0x0c80b90(widget)` in a leaf, `0x232f250(widget)` for a
+//!   child nav's widget.
+//! - `0x108abf0(widget, &rect)`: the widget's rect `{x, y, w, h}` with the
+//!   parents' offsets (`0x108ac40` + `0x108ac70`); the centre is
+//!   `xy + 0.5 * wh` (`0x2a29640`, 0.5 at `0x145fc6edc`).
+//! - `0x232f110(nav)`: the focused leaf widget under a nav.
+//! - Class tests (after the crash at `larp-image+0x230a693`): an
+//!   object is a widget only by the title's `0x5359d40` (`vt[3]` IsA with the
+//!   widget type of `0x66a3d0`), asked only of a heap object (VirtualQuery)
+//!   whose `.rdata` vtable has an IsA-shaped slot 3; a widget's behaviour
+//!   list (`+0x78`, `{data, u16 count}`) is walked here, not by `0x0c80c30`.
+//!
+//! Where it runs: the navigation class's vtable slots 8 (`0x18601e0`, its
+//! event handler), 10, 13 and 15 (empty functions the UI calls) point at a
+//! thunk that notes the object and, on whatever thread the title runs that
+//! call (a test run saw the event handler on many threads: the UI runs as
+//! jobs), looks at that nav's own screen only (its root through `+0x70`),
+//! one look at a time (`try_lock`), at most every ~8 ms per screen; then it
+//! jumps to the title's function. Slot 0 (`0x232f510`, destructor)
+//! forgets the object. Only the pointers in `.rdata` change, before the
+//! title runs, and only when every function used has build 1.0.2.1's
+//! bytes (`crate::vtslot`: a slot another hook of the layer took still
+//! checks against the function it held).
+//!
+//! Lines: `menu pointer: ...` (items on screen with pointer, index, focus and
+//! rect; each focus moved, each click, a summary every ~5 s).
+//!
+//! Hook pattern as `crate::mapmouse` (ported from Darner, GPL-3.0, TrustNo1,
+//! git.gtahub.st/trustno1/Darner, release v2026.12.04.01); this module is
+//! under the same licence.
 
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
+
+use larp_loader::callhook;
+use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 pub mod ui;
+use ui::*;
+
+const PREFERRED: usize = 0x1_4000_0000;
+
+const NAV_FIRST: [usize; 3] = [0x0232_f510, 0x0232_f590, 0x0232_e340];
+/// The slots taken: (slot, the function it holds in build 1.0.2.1).
+const NAV_SLOTS: [(usize, usize); 5] = [
+    (0, 0x0232_f510),
+    (8, 0x0186_01e0),
+    (10, 0x0595_5790),
+    (13, 0x0000_4380),
+    (15, 0x0000_4380),
+];
+const SLOT_DTOR: u32 = 0;
+
+/// The title's functions called, with their first bytes in build 1.0.2.1.
+const FOCUS_NEAREST: usize = 0x0232_ed00;
+/// The navigation's "focus state from the focused widget" (`0x57ceda0`, the
+/// nav in rcx, nothing else read): finds the focused item, its grid x/y
+/// (`0x2a824f0`) and calls `0x232e4f0(nav, name, x, y, ...)`, which stores
+/// `FocusLinearIndex` (`nav + 0x1a4`) and notifies its bindings
+/// (`0x1a3f260`). The D-pad's `nav.step` calls it after each move
+/// (ui-trace-completo trecho 12, q33316: `scroll_state` ->
+/// `focus_linear_index rdx=0xe66bd5c6 r8=6 r9=6`); `0x232ed00` does not. The
+/// Progress grid's panel and counter follow `navigable.FocusLinearIndex`
+/// (XML: bound one way to `progress.DataProvider.CurrentItemIndex`).
+const FOCUS_SYNC: usize = 0x057c_eda0;
+const FOCUS_SYNC_CODE: [u8; 16] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x38, 0x66, 0x83, 0x79, 0x68];
+static FOCUS_SYNC_OK: AtomicBool = AtomicBool::new(false);
+const FOCUS_NEAREST_CODE: [u8; 19] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0xe8, 0x00, 0x00,
+    0x00,
+];
+/// The item's focus state, as `0x230b540`/`0x230b790` set it: the type id of
+/// its focus behaviour (`0x0c80c20` reads `[0x14685aaa0]`), the behaviour
+/// lookup in a widget's list (`0x0c80c30`) and the "the widget keeps it
+/// itself" test (`0x230b170`): widget `+0x1c1` (`0x2a320b0`) or behaviour
+/// `+0x40` (`0x230b020`).
+const FOCUS_TYPE_READ: usize = 0x00c8_0c20;
+const FOCUS_TYPE_READ_CODE: [u8; 9] = [0x8b, 0x05, 0x7a, 0x9e, 0xbd, 0x05, 0x89, 0x01, 0xc3];
+const BEHAVIOUR_FIND: usize = 0x00c8_0c30;
+const BEHAVIOUR_FIND_CODE: [u8; 9] = [0x48, 0x83, 0xec, 0x28, 0x48, 0x85, 0xc9, 0x74, 0x11];
+/// The UI's per-frame update (`0x31f560`, the game skeleton's entry of hash
+/// `0x2a907de0`): takes the UI owner object `[0x149e24e10]` for its thread,
+/// locks the UI data store `[0x149e24da8]` and drains the UI message queue
+/// (`call 0x31f670` at `0x31f5f2`). Our cursor update runs right after that
+/// call returns: the UI's owner thread, the store locked, the queue drained
+///.
+const FRAME_UPDATE: usize = 0x0031_f560;
+const FRAME_UPDATE_CODE: [u8; 9] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28];
+const QUEUE_DRAIN_SITE: usize = 0x0031_f5f2;
+const QUEUE_DRAIN: usize = 0x0031_f670;
+const QUEUE_DRAIN_CODE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x50];
+const UI_OWNER: usize = 0x09e2_4e10;
+/// Type ids (as the classes' "type id" getters read them) of
+/// `uiScreenSelectableBehavior` (`0x232ccd0` reads `[0x146868c70]`), the tab's
+/// selectable (`0x1461ba540`, `0x232a000` reads `[0x146869000]`) and the ranged
+/// value behaviour (`0x1461b89a0`, `0x23367c0` reads `[0x146867658]`).
+const SEL_TYPE_READ: usize = 0x0232_ccd0;
+const SEL_TYPE_READ_CODE: [u8; 9] = [0x8b, 0x05, 0x9a, 0xbf, 0x53, 0x04, 0x89, 0x01, 0xc3];
+const TAB_TYPE_READ: usize = 0x0232_a000;
+const TAB_TYPE_READ_CODE: [u8; 9] = [0x8b, 0x05, 0xfa, 0xef, 0x53, 0x04, 0x89, 0x01, 0xc3];
+const RANGED_TYPE_READ: usize = 0x0233_67c0;
+const RANGED_TYPE_READ_CODE: [u8; 9] = [0x8b, 0x05, 0x92, 0x0e, 0x53, 0x04, 0x89, 0x01, 0xc3];
+/// The ranged value behaviour (`0x1461b89a0`): one step `0x2336470(this, dir)`
+/// (slot 29), a normalized position `0x2336600(this, t: f32)` (slot 30).
+const RANGED_STEP: usize = 0x0233_6470;
+const RANGED_STEP_CODE: [u8; 10] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x85, 0xd2, 0x0f, 0x84];
+/// The tab control (`0x1461ba3e0`, 0x2d8 bytes): type id read by `0x232c380`
+/// (`[0x146868fb8]`), current index `+0x290`, count `+0x288`; `0x232be50(this,
+/// old, dir)` applies a new index (what LB/RB's `0x232be00`/`0x232bdb0` call
+/// after writing `+0x290`).
+const CONTROL_TYPE_READ: usize = 0x0232_c380;
+const CONTROL_TYPE_READ_CODE: [u8; 9] = [0x8b, 0x05, 0x32, 0xcc, 0x53, 0x04, 0x89, 0x01, 0xc3];
+/// The adjustable behaviour base (`uiScreenAdjustableBehaviorBase`, 0xa0
+/// bytes; type id read by `0x23330c0`, `[0x146867ff0]`): its message handler
+/// (slot 21, `0x2332a60`) takes the left/right message whose type
+/// `0x2333060(+0x90, +0x94, &type)` gives, then `vt+0xe0(this, msg)` reads the
+/// direction as the signed byte `msg+8` (`0x2335d00` → `vt+0xe8`, the step).
+const ADJ_TYPE_READ: usize = 0x0233_30c0;
+const ADJ_TYPE_READ_CODE: [u8; 9] = [0x8b, 0x05, 0x2a, 0x4f, 0x53, 0x04, 0x89, 0x01, 0xc3];
+/// The navigation's step by a direction (`0x232fe90(nav, &message)`): the
+/// one caller is the navigation's handler `0x18601e0` (D-pad message
+/// `0xf700add2`), which builds the step message on its stack. For the
+/// message type `0xc80b7bdc` it reads `dx`/`dy` as bytes at `+0x10`/`+0x11`
+/// (`0x232ff3e`), steps with `0x232ffc0(nav, dx, dy)` (child navs: the
+/// focused one first; leaf: the next index, `0x230b6e0` focus,
+/// `0x2a28b90` bring into view) and, on 2 (moved), `0x57ceda0` (scroll
+/// state, `FocusLinearIndex`) and the moved message to the listeners
+/// (`0x23c2c40`). Returns 0 (no move: end of the list), 1 or 2.
+const NAV_STEP: usize = 0x0232_fe90;
+const NAV_STEP_CODE: [u8; 24] = [
+    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x38, 0x48, 0x8b, 0x02, 0x48, 0x8d, 0x5c, 0x24, 0x34, 0x48, 0x89,
+    0xcf, 0x48, 0x89, 0xd6, 0x48,
+];
+/// `movsx ebx, byte [rsi+0x10]; movsx r8d, byte [rsi+0x11]`: the step's bytes.
+const NAV_STEP_BYTES_AT: usize = 0x0232_ff3e;
+const NAV_STEP_BYTES_CODE: [u8; 9] = [0x0f, 0xbe, 0x5e, 0x10, 0x44, 0x0f, 0xbe, 0x46, 0x11];
+/// `cmp eax, 0xc80b7bdc` in the step: the message type it reads as bytes.
+const NAV_STEP_TYPE_CMP: usize = 0x0232_feef;
+const NAV_STEP_TYPE_CMP_CODE: [u8; 5] = [0x3d, 0xdc, 0x7b, 0x0b, 0xc8];
+const STEP_MESSAGE_TYPE_ID: usize = 0x0696_9c18;
+const STEP_MESSAGE_TYPE: u32 = 0xc80b_7bdc;
+const FOCUSED_WIDGET_CODE: [u8; 13] = [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xc8, 0x66, 0x83, 0x78, 0x68, 0x00];
+const WIDGET_TYPE_READ: usize = 0x0066_a3d0;
+const WIDGET_TYPE_READ_CODE: [u8; 9] = [0x8b, 0x05, 0x12, 0xa7, 0x30, 0x06, 0x89, 0x01, 0xc3];
+/// The widget base class's IsA (slot 3 of `0x146310470`, its vtable).
+const WIDGET_ISA: usize = 0x02a2_c600;
+/// The Settings screen's tab bar is not a `uiScreenTabControlBehavior`: it
+/// is a widget, `rage__fwuiTabHeaderControl` (`COR_TabHeaderControl` in
+/// `SCRN_SettingsMenu`, vtable `0x1463149a0`, 0x350 bytes; type id
+/// `[0x146975dc8]` = joaat of the name, read by `0x2a2fd10`), whose tab
+/// items are `rage__fwuiTabItemControl` widgets (`controls/user/tab_shard`,
+/// type id `[0x146975b80]`, `0x2a2c1c0`). Read in the binary:
+/// - `+0x310`: the items' container path holder (`0x2a2c040`: widget
+///   `[holder + 8]`), its children (`+0x16c`/`+0x170`) are the tabs and
+///   their index is the tab index; `+0x33c` current index; `+0x34d` = 2 while
+///   a change runs (the LB/RB handler finishes it first);
+/// - `0x2a2eb70(header, index, forward)`: select a tab (what the LB/RB
+///   handler `0x2a2e820`, message `rage__fwuiInputMessageItemNavigatePage`,
+///   calls after `0x2a2ea40` next / `0x2a2ead0` previous visible index).
+const TAB_HEADER_TYPE_READ: usize = 0x02a2_fd10;
+const TAB_HEADER_TYPE_READ_CODE: [u8; 9] = [0x8b, 0x05, 0xb2, 0x60, 0xf4, 0x03, 0x89, 0x01, 0xc3];
+const TAB_ITEM_TYPE_READ: usize = 0x02a2_c1c0;
+const TAB_ITEM_TYPE_READ_CODE: [u8; 9] = [0x8b, 0x05, 0xba, 0x99, 0xf4, 0x03, 0x89, 0x01, 0xc3];
+/// The pad A's message type (`rage__fwuiInputMessageAccept`, `[0x1469697a0]`,
+/// read by `0x2a506f0`). A list row of the Settings can have two selectables
+/// (`settings_list_item_radio_toggle`: `selectable` waits for Accept and
+/// fires `radio_button_pressed` → `0x23accd0`, the preview;
+/// `restoreDefaultsSingleHotkey` waits for `ResetDefaultSingleOption`,
+/// `[0x146969860]`): the click goes to the one that waits for Accept.
+const ACCEPT_TYPE_READ: usize = 0x02a5_06f0;
+const ACCEPT_TYPE_READ_CODE: [u8; 9] = [0x8b, 0x05, 0xaa, 0x90, 0xf1, 0x03, 0x89, 0x01, 0xc3];
+const NAV_HAS_FOCUS: u64 = 0x1b1;
+const LIVE_MAX: usize = 64;
+/// A nav counts as on screen while one of its slots ran this recently.
+const LIVE_FRESH_US: u64 = 300_000;
+const TICK_EVERY_US: u64 = 8_000;
+const SUMMARY_EVERY_US: u64 = 5_000_000;
+const ACTION_LINES: u32 = 40;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Off,
+    On,
+}
+
+/// `LARP_MENU_POINTER`; unset: on with `LARP_MENU_CURSOR`.
+static MODE: LazyLock<Mode> = LazyLock::new(|| {
+    if larp_core::switch::tri("LARP_MENU_POINTER").unwrap_or_else(|| larp_core::switch::on("LARP_MENU_CURSOR")) {
+        return Mode::On;
+    }
+    Mode::Off
+});
+
+static LIVE: [AtomicU64; LIVE_MAX] = [const { AtomicU64::new(0) }; LIVE_MAX];
+static LIVE_SEEN: [AtomicU64; LIVE_MAX] = [const { AtomicU64::new(0) }; LIVE_MAX];
+static LAST_TICK_US: AtomicU64 = AtomicU64::new(0);
+static NEXT_SUMMARY_US: AtomicU64 = AtomicU64::new(0);
+static SLOT_CALLS: [AtomicU64; NAV_SLOTS.len()] = [const { AtomicU64::new(0) }; NAV_SLOTS.len()];
+static TICKS: AtomicU64 = AtomicU64::new(0);
+/// The mouse over the client area (share of it), and counters of its moves
+/// and left clicks (the window's thread writes, the looks read).
+static POS_X: AtomicU32 = AtomicU32::new(0x3f00_0000);
+static POS_Y: AtomicU32 = AtomicU32::new(0x3f00_0000);
+static STATE: Mutex<State> = Mutex::new(State::new());
+
+thread_local! {
+    static IN_TICK: Cell<bool> = const { Cell::new(false) };
+    /// The look runs from the UI's per-frame update (the owner thread).
+    static FROM_FRAME: Cell<bool> = const { Cell::new(false) };
+    /// Calls of the queue drain under way on this thread: their real return.
+    static DRAIN_CALLS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn now_us() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_micros() as u64
+}
+
+/// Per root: the items' signature, since when, and whether the settled
+/// dump was written; the last look.
+#[derive(Clone, Copy)]
+struct RootSeen {
+    root: u64,
+    last_tick_us: u64,
+}
+
+// ---------------------------------------------------------------------------
+// The look at a screen (from its navigation's own calls).
+// ---------------------------------------------------------------------------
+
+struct State {
+    seen: Vec<RootSeen>,
+    focus_logged: u64,
+    action_lines: u32,
+    /// The last non-zero focused item; the moves already looked at; the last cursor line.
+    last_focus: u64,
+}
+
+impl State {
+    const fn new() -> Self {
+        Self {
+            seen: Vec::new(),
+            focus_logged: 0,
+            action_lines: 0,
+            last_focus: 0,
+        }
+    }
+
+    fn line(&mut self) -> bool {
+        self.action_lines += 1;
+        self.action_lines <= ACTION_LINES
+    }
+}
+
+/// The mouse may act on a menu now: a cursor context on, the mouse let go,
+/// no world map, no `F10` menu.
+fn menu_on() -> bool {
+    BASE.load(Ordering::Relaxed) != 0
+        && *MODE == Mode::On
+        && context_steady()
+        && !crate::modules::gameinput::mouse::mouse_captured()
+        && !crate::mapmouse::is_map_open_now()
+        && !crate::settings::is_open()
+}
+
+/// A cursor context is on, or was less than [`CONTEXT_GRACE_US`] ago:
+/// switching tabs or screens drops it for a few frames (a test run), which
+/// must not stop the mouse (`crate::menucursor` decides the capture).
+fn context_steady() -> bool {
+    let now = now_us();
+    if crate::contextprobe::cursor_context_active() {
+        CONTEXT_LAST_ON_US.store(now.max(1), Ordering::Relaxed);
+        return true;
+    }
+    let last = CONTEXT_LAST_ON_US.load(Ordering::Relaxed);
+    last != 0 && now.saturating_sub(last) < CONTEXT_GRACE_US
+}
+
+const CONTEXT_GRACE_US: u64 = 300_000;
+static CONTEXT_LAST_ON_US: AtomicU64 = AtomicU64::new(0);
+/// A menu with the cursor actions is on (the probe's lines), whatever the mouse does.
+fn menu_shown() -> bool {
+    context_steady()
+        && !crate::mapmouse::is_map_open_now()
+        && !crate::settings::is_open()
+}
+
+// ---------------------------------------------------------------------------
+// The world map's side bar and tab bar.
+//
+// The map screen (`map_scripted/screens/map_scripted_tab_map`, `SCRN_Map`)
+// has, besides the map (`UIMapViewNavigable` + `uiMapCursorBehavior`, which
+// `crate::mapmouse` drives: cursor, click, drag, wheel):
+// - the side bar `VB_LeftSide/PRE_Map_Index`: the legend list `SV_List` and
+//   the filter toolbar `SP_Filter_Toolbar`, items with
+//   `uiScreenFocusableBehavior` + `uiFocusedScriptEventBehavior`
+//   (`IndexListItem` / `FilterToolbarItem` on the channel `MAP_MENU`), under
+//   two `uiScreenNavigationBehavior`s (`navigable`, enabled by
+//   `UiMapDataProvider._isMapIndexNavigable`). The blade opens
+//   (`anim_in` = `map_index_blade_open`, header and filters visible) on
+//   `UiMapDataProvider._isMapIndexOpen`, which the map's script sets when the
+//   FOCUS goes into that list (the focused item's script event): with the
+//   pad, the navigation's move between panels. Here: the item under the mouse
+//   gets the focus by the same native calls the menus use (`focus_native`:
+//   `0x232e8a0` on the branch that had it, then `0x232ed00`), so the title's
+//   own focus event opens the blade. No hover visual in those prefabs other
+//   than the focus one (`uiBehaviorStyledState`).
+// - the tab bar `map_scripted/controls/header_tab_group`
+//   (`rage__fwuiTabHeaderControl` `COR_TabHeaderControl`, four
+//   `rage__fwuiTabItemControl` `PRE_Tab_*`, arrows `ICON_Left`/`ICON_right`
+//   inside its grid `GRD_TabGroup`): the Settings' class, clicked with
+//   `0x2a2eb70` (no hover state in the prefab: click and wheel only).
+// The screen's widget tree is reached from the map's cursor behaviour (its
+// update noted through vtable slot 7), its navigations by walking that tree.
+// Clicks and the wheel on the map itself stay `crate::mapmouse`'s: this part
+// acts only inside the rects it publishes ([`map_ui_at`]).
+// ---------------------------------------------------------------------------
+
+/// One look at `root`'s screen, from a call of the title on that screen's
+/// navigation (whatever thread runs it; `st` is held, so one look at a time).
+///
+/// # Safety
+/// Inside a call of the title on `root`'s tree, the calls' bytes matched at install.
+unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
+    // SAFETY: every address here is `root` (a navigation the title called us for, or one found in
+    // its tree: the caller's promise), the items, widgets and behaviours read out of it, on the
+    // UI's owner thread (the title's own call or its per-frame update), and the title's functions
+    // at `base`, whose bytes matched at install.
+    unsafe {
+        let now = now_us();
+        if !menu_shown() {
+            return;
+        }
+        // At most one look per root every ~8 ms.
+        let slot = match st.seen.iter().position(|s| s.root == root) {
+            Some(i) => i,
+            None => {
+                if st.seen.len() >= 16 {
+                    st.seen.remove(0);
+                }
+                st.seen.push(RootSeen {
+                    root,
+                    last_tick_us: 0,
+                });
+                st.seen.len() - 1
+            }
+        };
+        if now.saturating_sub(st.seen[slot].last_tick_us) < TICK_EVERY_US {
+            return;
+        }
+        st.seen[slot].last_tick_us = now;
+        // SAFETY: the caller's promise.
+        let roots = roots(base, root);
+        if roots.is_empty() {
+            return;
+        }
+        TICKS.fetch_add(1, Ordering::Relaxed);
+        note_tick_thread(thread);
+        // SAFETY: a validated nav.
+        let has_focus = rd::<u8>(root + NAV_HAS_FOCUS) != 0;
+        if has_focus {
+            FOCUS_TICKS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // What the window's thread and the pad's poll work from.
+        let r = &roots[0];
+        // Only a screen with the focus, a focused item and items is worked
+        // against; a screen that lost it (another tab, a hidden one) is dropped.
+        // (A focused item that reads 0 -- e.g. while its focus visual is off -- keeps the screen.)
+        let usable = has_focus && !r.items.is_empty();
+        if !usable {
+            return;
+        }
+        // The focused item (the last one seen while it reads 0).
+        if r.focused != 0 {
+            st.last_focus = r.focused;
+        }
+        let focus = if r.focused != 0 { r.focused } else { st.last_focus };
+        if focus != st.focus_logged {
+            st.focus_logged = focus;
+            if let Some(i) = r.items.iter().find(|i| i.widget == focus)
+                && st.line()
+            {
+                tracing::info!(
+                    root = format_args!("{root:#x}"),
+                    leaf = format_args!("{:#x}", i.leaf),
+                    item = format_args!("{focus:#x}"),
+                    index = i.index,
+                    rect = ?i.rect,
+                    thread,
+                    "menu pointer: the title's focus is now on this item"
+                );
+            }
+        }
+        if !menu_on() {
+            return;
+        }
+        // Changes only from the UI's per-frame update (its owner thread) once it runs.
+        if frame_live() && !FROM_FRAME.with(Cell::get) {
+            return;
+        }
+    }
+}
+
+static FRAME_UPDATES: AtomicU64 = AtomicU64::new(0);
+static LAST_FRAME_US: AtomicU64 = AtomicU64::new(0);
+static LAST_FRAME_THREAD: AtomicU32 = AtomicU32::new(0);
+static FRAME_DRAIN_AFTER: AtomicUsize = AtomicUsize::new(0);
+static NAV_SAME_THREAD: AtomicU64 = AtomicU64::new(0);
+static NAV_OTHER_THREAD: AtomicU64 = AtomicU64::new(0);
+static FRAME_THREADS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+
+/// The UI's per-frame update ran in the last half second.
+fn frame_live() -> bool {
+    let last = LAST_FRAME_US.load(Ordering::Relaxed);
+    last != 0 && now_us().saturating_sub(last) < 500_000
+}
+
+/// Before `call 0x31f670` in `0x31f560`: its return goes through our stub.
+unsafe extern "C" fn drain_before(regs: *mut callhook::Regs) {
+    // SAFETY: `regs` is `callhook`'s saved registers and return slot on this thread's stack, for
+    // this call.
+    unsafe {
+        let after = FRAME_DRAIN_AFTER.load(Ordering::Relaxed);
+        if after == 0 {
+            return;
+        }
+        // SAFETY: `callhook`'s saved registers and stack return slot.
+        let regs = &mut *regs;
+        DRAIN_CALLS.with(|c| c.borrow_mut().push(regs.ret));
+        regs.ret = after as u64;
+    }
+}
+
+/// `0x31f670` returned inside `0x31f560`: the UI's owner thread, its data
+/// store locked, its message queue drained. The cursor update runs here.
+unsafe extern "C" fn drain_after(_rax: u64, slot: *mut u64) {
+    // SAFETY: `slot` is the stub's return-address slot on this thread's stack, for this call.
+    unsafe {
+        let Some(ret) = DRAIN_CALLS.with(|c| c.borrow_mut().pop()) else {
+            std::process::abort();
+        };
+        // SAFETY: the stub's return-address slot on the stack.
+        *slot = ret;
+        let base = BASE.load(Ordering::Acquire);
+        if base == 0 {
+            return;
+        }
+        let _ = std::panic::catch_unwind(|| {
+            // SAFETY: the UI's per-frame update, after its queue drain.
+            frame_update(base);
+        });
+    }
+}
+
+/// # Safety
+/// From [`drain_after`] only.
+unsafe fn frame_update(base: usize) {
+    // SAFETY: every address here is a navigation our vtable thunks noted, the map's cursor
+    // behaviour, the widgets read out of them, or an image global; inside the UI's per-frame
+    // update (owner thread, data store locked).
+    unsafe {
+        let _timed = crate::memcheck::timed(crate::memcheck::Hook::MenuPointer);
+        let now = now_us();
+        FRAME_UPDATES.fetch_add(1, Ordering::Relaxed);
+        LAST_FRAME_US.store(now, Ordering::Relaxed);
+        // SAFETY: a plain thread query.
+        let thread = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+        LAST_FRAME_THREAD.store(thread, Ordering::Relaxed);
+        for cell in &FRAME_THREADS {
+            let v = cell.load(Ordering::Relaxed);
+            if v == thread {
+                break;
+            }
+            if v == 0 && cell.compare_exchange(0, thread, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                // SAFETY: a global pointer of the image; the owner object's `+8`.
+                let (owner_obj, owner) = {
+                    let obj = ((base + UI_OWNER) as *const u64).read_unaligned();
+                    (obj, if ptr_ok(obj) { rd::<u64>(obj + 8) } else { 0 })
+                };
+                tracing::info!(
+                    thread,
+                    owner_obj = format_args!("{owner_obj:#x}"),
+                    owner = format_args!("{owner:#x}"),
+                    frame = larp_gpu::frame::current(),
+                    "menu pointer: the UI's per-frame update (0x31f560, after its queue drain) runs on this thread"
+                );
+                break;
+            }
+        }
+        if IN_TICK.with(Cell::get) {
+            return;
+        }
+        let mut st = match STATE.try_lock() {
+            Ok(st) => st,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                BUSY.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        };
+        // The screens on now: the roots of the navs the title made (and, with
+        // the world map open, the map screen's own, found from its tree).
+        let mut roots_seen: Vec<u64> = Vec::new();
+        for cell in &LIVE {
+            let nav = cell.load(Ordering::Acquire);
+            if nav == 0 {
+                continue;
+            }
+            if let Some(root) = root_of(base, nav)
+                && !roots_seen.contains(&root)
+            {
+                roots_seen.push(root);
+            }
+        }
+        IN_TICK.with(|c| c.set(true));
+        FROM_FRAME.with(|c| c.set(true));
+        for root in roots_seen {
+            // SAFETY: the UI's owner thread with its store locked; every call's bytes matched at install.
+            tick(base, &mut st, root, thread);
+        }
+        FROM_FRAME.with(|c| c.set(false));
+        IN_TICK.with(|c| c.set(false));
+        drop(st);
+        summary();
+    }
+}
+
+/// The threads looks ran on (the first few are logged once each).
+static TICK_THREADS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static TICK_THREADS_WINDOW: AtomicU64 = AtomicU64::new(0);
+static FOCUS_TICKS: AtomicU64 = AtomicU64::new(0);
+static BUSY: AtomicU64 = AtomicU64::new(0);
+static LAST_SUMMARY_FRAME: AtomicU64 = AtomicU64::new(0);
+
+fn note_tick_thread(thread: u32) {
+    for (i, cell) in TICK_THREADS.iter().enumerate() {
+        let v = cell.load(Ordering::Relaxed);
+        if v == thread {
+            TICK_THREADS_WINDOW.fetch_or(1 << i, Ordering::Relaxed);
+            return;
+        }
+        if v == 0 && cell.compare_exchange(0, thread, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            TICK_THREADS_WINDOW.fetch_or(1 << i, Ordering::Relaxed);
+            tracing::info!(thread, "menu pointer: a look at the menu ran on this thread (the navigation's own call)");
+            return;
+        }
+    }
+}
+
+fn summary() {
+    let now = now_us();
+    let next = NEXT_SUMMARY_US.load(Ordering::Relaxed);
+    if next == 0 {
+        let _ = NEXT_SUMMARY_US.compare_exchange(0, now + SUMMARY_EVERY_US, Ordering::Relaxed, Ordering::Relaxed);
+        return;
+    }
+    if now < next
+        || NEXT_SUMMARY_US
+            .compare_exchange(next, now + SUMMARY_EVERY_US, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let ticks = TICKS.swap(0, Ordering::Relaxed);
+    let frame = larp_gpu::frame::current();
+    let frames = frame.saturating_sub(LAST_SUMMARY_FRAME.swap(frame, Ordering::Relaxed));
+    let calls: Vec<String> = NAV_SLOTS
+        .iter()
+        .zip(SLOT_CALLS.iter())
+        .map(|(&(slot, _), c)| format!("{slot}={}", c.swap(0, Ordering::Relaxed)))
+        .collect();
+    let live = LIVE
+        .iter()
+        .zip(LIVE_SEEN.iter())
+        .filter(|(c, s)| c.load(Ordering::Relaxed) != 0 && now.saturating_sub(s.load(Ordering::Relaxed)) <= LIVE_FRESH_US)
+        .count();
+    let window = TICK_THREADS_WINDOW.swap(0, Ordering::Relaxed);
+    let threads: Vec<String> = (0..8)
+        .filter(|i| window & (1 << i) != 0)
+        .map(|i| TICK_THREADS[i].load(Ordering::Relaxed).to_string())
+        .collect();
+    if ticks == 0 && !menu_shown() {
+        return;
+    }
+    tracing::info!(
+        frame,
+        frames,
+        mode = ?*MODE,
+        menu_on = menu_on(),
+        ticks,
+        focus_ticks = FOCUS_TICKS.swap(0, Ordering::Relaxed),
+        tick_threads = %threads.join(","),
+        busy_skips = BUSY.swap(0, Ordering::Relaxed),
+        slot_calls = %calls.join(" "),
+        live_navs = live,
+        frame_updates = FRAME_UPDATES.swap(0, Ordering::Relaxed),
+        frame_thread = LAST_FRAME_THREAD.load(Ordering::Relaxed),
+        nav_events_on_frame_thread = NAV_SAME_THREAD.swap(0, Ordering::Relaxed),
+        nav_events_on_other_threads = NAV_OTHER_THREAD.swap(0, Ordering::Relaxed),
+        unreadable_reads = UNREADABLE.swap(0, Ordering::Relaxed),
+        not_widgets = NOT_WIDGET.swap(0, Ordering::Relaxed),
+        bad_behaviour_lists = BAD_BEHAVIOURS.swap(0, Ordering::Relaxed),
+        "menu pointer: the last ~5 s"
+    );
+}
+
+fn remember(nav: u64, now: u64) {
+    let mut free = None;
+    for (i, cell) in LIVE.iter().enumerate() {
+        let v = cell.load(Ordering::Relaxed);
+        if v == nav {
+            LIVE_SEEN[i].store(now, Ordering::Relaxed);
+            return;
+        }
+        if free.is_none() && (v == 0 || now.saturating_sub(LIVE_SEEN[i].load(Ordering::Relaxed)) > 10 * LIVE_FRESH_US) {
+            free = Some(i);
+        }
+    }
+    if let Some(i) = free {
+        LIVE_SEEN[i].store(now, Ordering::Relaxed);
+        LIVE[i].store(nav, Ordering::Release);
+    }
+}
+
+fn forget(nav: u64) {
+    for cell in &LIVE {
+        let _ = cell.compare_exchange(nav, 0, Ordering::AcqRel, Ordering::Relaxed);
+    }
+}
+
+/// From the thunks: `id` = index in [`NAV_SLOTS`], `this` = the nav. On
+/// whatever thread the title runs that navigation's call: the look at its
+/// screen runs there, one at a time (`STATE` taken with `try_lock`; busy =
+/// skipped, the next call looks).
+unsafe extern "C" fn on_nav(id: u32, this: u64) {
+    // SAFETY: `this` is the navigation behaviour whose vtable slot the title just called (our
+    // thunk passes its `rcx`); every other address is read out of it, on this call's thread.
+    unsafe {
+        let Some(&(slot, _)) = NAV_SLOTS.get(id as usize) else {
+            return;
+        };
+        SLOT_CALLS[id as usize].fetch_add(1, Ordering::Relaxed);
+        if slot as u32 == SLOT_DTOR {
+            forget(this);
+            return;
+        }
+        let now = now_us();
+        remember(this, now);
+        let base = BASE.load(Ordering::Acquire);
+        if base == 0 || IN_TICK.with(Cell::get) {
+            return;
+        }
+        if frame_live() {
+            // The measurement: is the navigation's event handler on the UI's frame thread?
+            if slot == 8 {
+                // SAFETY: a plain thread query.
+                let thread = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+                if thread == LAST_FRAME_THREAD.load(Ordering::Relaxed) {
+                    NAV_SAME_THREAD.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    NAV_OTHER_THREAD.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return;
+        }
+        // Cheap global gate first (any root), then the per-root one in `tick`.
+        if now.saturating_sub(LAST_TICK_US.load(Ordering::Relaxed)) < TICK_EVERY_US / 4 {
+            return;
+        }
+        let Some(root) = root_of(base, this) else {
+            return;
+        };
+        let mut st = match STATE.try_lock() {
+            Ok(st) => st,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                BUSY.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        };
+        LAST_TICK_US.store(now, Ordering::Relaxed);
+        // SAFETY: a plain thread query.
+        let thread = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+        IN_TICK.with(|c| c.set(true));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: inside the title's call on `root`'s tree; every call's
+            // bytes matched at install.
+            tick(base, &mut st, root, thread);
+        }));
+        drop(st);
+        IN_TICK.with(|c| c.set(false));
+        summary();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The mouse (the window's thread). No input is simulated: the window's thread
+// only notes where the mouse is and what it asked for; the looks (inside the
+// title's own calls of the screen's navigation) do it with the title's
+// functions.
+// ---------------------------------------------------------------------------
+
+fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
+    // SAFETY: every address here is the title objects this look found (the caller's promise) or
+    // read out of it through the checked `rd`, on the UI's owner thread (the title's own call or
+    // its per-frame update), and the title's functions at `base`, whose bytes matched at install.
+    unsafe {
+        let mut rect = RECT::default();
+        // SAFETY: a plain query on a live window.
+        if wm::GetClientRect(hwnd, &mut rect) == 0 {
+            return None;
+        }
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        (w > 0 && h > 0).then(|| [(x as f32 / w as f32).clamp(0.0, 1.0), (y as f32 / h as f32).clamp(0.0, 1.0)])
+    }
+}
+
+/// The window's mouse messages (its thread). The title still gets them.
+pub(crate) fn on_message(hwnd: HWND, message: u32, _wparam: usize, lparam: isize) {
+    if BASE.load(Ordering::Relaxed) == 0 || *MODE == Mode::Off {
+        return;
+    }
+    let (x, y) = ((lparam & 0xffff) as i16 as i32, ((lparam >> 16) & 0xffff) as i16 as i32);
+    match message {
+        wm::WM_MOUSEMOVE => {
+            if let Some([nx, ny]) = client_norm(hwnd, x, y) {
+                POS_X.store(nx.to_bits(), Ordering::Relaxed);
+                POS_Y.store(ny.to_bits(), Ordering::Relaxed);
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Install.
+// ---------------------------------------------------------------------------
+
+/// Our cursor update after the UI's queue drain in `0x31f560`.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_frame(base: usize) {
+    // SAFETY: `base` is the mapped title image and no title thread runs yet (the caller's
+    // promise): the frame update's call site is redirected by `callhook`.
+    unsafe {
+        if !bytes_match(base, FRAME_UPDATE, &FRAME_UPDATE_CODE) || !bytes_match(base, QUEUE_DRAIN, &QUEUE_DRAIN_CODE) {
+            tracing::warn!("menu pointer: not build 1.0.2.1's UI frame update: the looks stay on the navigation's events");
+            return;
+        }
+        let stub = match callhook::after_stub(drain_after) {
+            Ok(stub) => stub,
+            Err(e) => {
+                tracing::warn!(error = %e, "menu pointer: no stub for the UI frame update: the looks stay on the navigation's events");
+                return;
+            }
+        };
+        FRAME_DRAIN_AFTER.store(stub, Ordering::Relaxed);
+        // SAFETY: the caller's promise; `redirect_call` checks the call's target.
+        match callhook::redirect_call(base + QUEUE_DRAIN_SITE, base + QUEUE_DRAIN, drain_before) {
+            Ok(()) => tracing::info!(
+                site = format_args!("{:#x}", PREFERRED + QUEUE_DRAIN_SITE),
+                "menu pointer: the cursor update runs in the UI's per-frame update (0x31f560, after its queue drain 0x31f670)"
+            ),
+            Err(e) => {
+                FRAME_DRAIN_AFTER.store(0, Ordering::Relaxed);
+                tracing::warn!(error = %e, "menu pointer: the UI frame update's call differs: the looks stay on the navigation's events");
+            }
+        }
+    }
+}
+
+/// Points the navigation class's slots at thunks of ours when
+/// `LARP_MENU_POINTER` is on and every function used is build 1.0.2.1's.
+///
+/// # Safety
+/// `base` is the mapped title image and no title thread runs yet. Call it
+/// after the other hooks on the same vtables (`crate::vtslot`).
+pub unsafe fn install(base: usize) {
+    // SAFETY: `base` is the mapped title image and no title thread runs yet (the caller's
+    // promise): its headers, code bytes and `.rdata` slots are read, and only those slots and our
+    // own allocations are written.
+    unsafe {
+        if *MODE == Mode::Off {
+            return;
+        }
+        let size = image_size(base);
+        let code_ok = bytes_match(base, FOCUS_NEAREST, &FOCUS_NEAREST_CODE)
+            && bytes_match(base, NAV_STEP, &NAV_STEP_CODE)
+            && bytes_match(base, NAV_STEP_BYTES_AT, &NAV_STEP_BYTES_CODE)
+            && bytes_match(base, NAV_STEP_TYPE_CMP, &NAV_STEP_TYPE_CMP_CODE)
+            && bytes_match(base, STEP_MESSAGE_TYPE_ID, &STEP_MESSAGE_TYPE.to_le_bytes())
+            && bytes_match(base, SEL_TYPE_READ, &SEL_TYPE_READ_CODE)
+            && bytes_match(base, TAB_TYPE_READ, &TAB_TYPE_READ_CODE)
+            && bytes_match(base, RANGED_TYPE_READ, &RANGED_TYPE_READ_CODE)
+            && bytes_match(base, CONTROL_TYPE_READ, &CONTROL_TYPE_READ_CODE)
+            && bytes_match(base, ADJ_TYPE_READ, &ADJ_TYPE_READ_CODE)
+            && bytes_match(base, RANGED_STEP, &RANGED_STEP_CODE)
+            && bytes_match(base, FOCUS_TYPE_READ, &FOCUS_TYPE_READ_CODE)
+            && bytes_match(base, BEHAVIOUR_FIND, &BEHAVIOUR_FIND_CODE)
+            && bytes_match(base, WIDGET_RECT, &WIDGET_RECT_CODE)
+            && bytes_match(base, WIDGET_CHILDREN, &WIDGET_CHILDREN_CODE)
+            && bytes_match(base, WIDGET_FOCUSABLE, &WIDGET_FOCUSABLE_CODE)
+            && bytes_match(base, NAV_WIDGET_FOCUSABLE, &NAV_WIDGET_FOCUSABLE_CODE)
+            && bytes_match(base, FUNCTOR_MANAGER, &FUNCTOR_MANAGER_CODE)
+            && bytes_match(base, EMPTY_FUNCTION, &[0xc3])
+            && bytes_match(base, AS_WIDGET, &AS_WIDGET_CODE)
+            && bytes_match(base, WIDGET_TYPE_READ, &WIDGET_TYPE_READ_CODE)
+            && bytes_match(base, TAB_HEADER_TYPE_READ, &TAB_HEADER_TYPE_READ_CODE)
+            && bytes_match(base, TAB_ITEM_TYPE_READ, &TAB_ITEM_TYPE_READ_CODE)
+            && bytes_match(base, ACCEPT_TYPE_READ, &ACCEPT_TYPE_READ_CODE)
+            // The type ids are joaat of the class names (initialized data).
+            && bytes_match(base, FOCUSED_WIDGET, &FOCUSED_WIDGET_CODE);
+        let Some(sections) = sections_of(base) else {
+            tracing::warn!("menu pointer: the title's .text/.rdata not found: no mouse on the menus' items");
+            return;
+        };
+        // The widget class's own IsA must have the shape our class test relies on.
+        if !code_ok || NAV_VTABLE + 0x100 > size || !isa_shaped(&sections, (base + WIDGET_ISA) as u64) {
+            tracing::warn!("menu pointer: not build 1.0.2.1's code: no mouse on the menus' items");
+            return;
+        }
+        let focus_sync_ok = bytes_match(base, FOCUS_SYNC, &FOCUS_SYNC_CODE);
+        FOCUS_SYNC_OK.store(focus_sync_ok, Ordering::Relaxed);
+        tracing::info!(
+            ok = focus_sync_ok,
+            "menu pointer: after a native focus (0x232ed00) the nav's focus state is synced (0x57ceda0, as the D-pad's step: FocusLinearIndex and its bindings)"
+        );
+        // Each slot holds build 1.0.2.1's function, or the UI probe's thunk of it.
+        let slot_now = |slot: usize| -> usize {
+            // SAFETY: inside the mapped image (checked above).
+            ((base + NAV_VTABLE + slot * 8) as *const usize).read_unaligned()
+        };
+        let holds = |slot: usize, function: usize| -> bool {
+            let now = slot_now(slot);
+            now == base + function || crate::vtslot::original_at(base + NAV_VTABLE + slot * 8) == Some(base + function)
+        };
+        if (0..3).any(|i| !holds(i, NAV_FIRST[i])) || NAV_SLOTS.iter().any(|&(slot, f)| !holds(slot, f)) {
+            tracing::warn!(
+                vtable = format_args!("{:#x}", PREFERRED + NAV_VTABLE),
+                "menu pointer: not build 1.0.2.1's navigation vtable: no mouse on the menus' items"
+            );
+            return;
+        }
+        let codes: Vec<Vec<u8>> = NAV_SLOTS
+            .iter()
+            .enumerate()
+            .map(|(i, &(slot, _))| crate::vtslot::thunk_with(i as u32, on_nav as *const () as usize, slot_now(slot)))
+            .collect();
+        let stride = codes.iter().map(Vec::len).max().unwrap_or(0).next_multiple_of(16);
+        let bytes = stride * codes.len();
+        // SAFETY: a fresh allocation of ours.
+        let page = VirtualAlloc(std::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+        if page == 0 {
+            tracing::warn!("menu pointer: no memory for the thunks: no mouse on the menus' items");
+            return;
+        }
+        for (i, code) in codes.iter().enumerate() {
+            // SAFETY: inside our allocation.
+            std::ptr::copy_nonoverlapping(code.as_ptr(), (page + i * stride) as *mut u8, code.len());
+        }
+        let mut old = 0;
+        // SAFETY: our allocation.
+        if VirtualProtect(page as _, bytes, PAGE_EXECUTE_READ, &mut old) == 0 {
+            tracing::warn!("menu pointer: the thunks could not be made executable: no mouse on the menus' items");
+            return;
+        }
+        let _ = SECTIONS.set(sections);
+        BASE.store(base, Ordering::Release);
+        let mut written = 0;
+        for (i, &(slot, _)) in NAV_SLOTS.iter().enumerate() {
+            let at = base + NAV_VTABLE + slot * 8;
+            let expected = slot_now(slot);
+            let mut was = 0;
+            // SAFETY: an 8-byte pointer in the image's `.rdata`, read above; no
+            // title thread runs, so nothing reads it meanwhile.
+            {
+                if VirtualProtect(at as _, 8, PAGE_READWRITE, &mut was) == 0 {
+                    continue;
+                }
+                if (at as *const usize).read_unaligned() == expected {
+                    (at as *mut usize).write_unaligned(page + i * stride);
+                    written += 1;
+                    crate::vtslot::note(at, expected);
+                }
+                VirtualProtect(at as _, 8, was, &mut was);
+            }
+        }
+        if written != NAV_SLOTS.len() {
+            tracing::warn!(written, "menu pointer: not every navigation slot could be taken");
+        }
+        // SAFETY: the caller's promise.
+        // SAFETY: the caller's promise.
+        // SAFETY: the caller's promise.
+        install_frame(base);
+        tracing::info!(
+            mode = ?*MODE,
+            slots = written,
+            vtable = format_args!("{:#x}", PREFERRED + NAV_VTABLE),
+            focus_call = format_args!("{:#x}", PREFERRED + FOCUS_NEAREST),
+            step_call = format_args!("{:#x}", PREFERRED + NAV_STEP),
+            "menu pointer: the menus' navigation goes through us (no simulated input: hover/click focus natively, the wheel takes the title's D-pad step; accept and back pending)"
+        );
+    }
+}

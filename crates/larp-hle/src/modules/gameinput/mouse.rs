@@ -2238,6 +2238,10 @@ pub fn handle_window_message(
     if !REGISTERED.load(Ordering::Relaxed) {
         register_raw_mouse(hwnd);
     }
+    // The menus' items (`crate::menupointer`, `LARP_MENU_POINTER`): hover,
+    // clicks and wheel while a menu with the cursor actions is on and the
+    // mouse is let go (not on the world map, not with the `F10` menu).
+    crate::menupointer::on_message(hwnd, message, wparam, lparam);
 
     // Fast path for high-rate captured `WM_INPUT` packets: skip `mapmouse::is_map_active()`
     // when the 8 ms poll recently confirmed the map is closed.
