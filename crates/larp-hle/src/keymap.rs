@@ -33,8 +33,8 @@
 //!   `INPUT_GAME_MENU_CANCEL`), in the game it opens the pause
 //!   (`INPUT_FRONTEND_PAUSE`, which the pause menu also takes as "close
 //!   all"). So the pause bindings of `KEY_ESCAPE` get the unused key 0xE8,
-//!   and `crate::nativekbm` sends Esc as 0xE8: Esc is the pause; a screen's
-//!   back by Esc comes with the title's contexts.
+//!   and `crate::nativekbm` sends Esc as 0xE8 while no menu context (with the
+//!   cursor actions, `crate::contextprobe`) is on.
 //! - A slot without a key (or a mouse key without the device's mouse,
 //!   `LARP_NATIVE_KBM_MOUSE=1`) gets no mapping (a binding on
 //!   `INVALID_SOURCE` is never updated and kept a stale "live" state); a
@@ -44,10 +44,22 @@
 //! mappings in), the virtual pad stops pressing anything for the keyboard
 //! (`gameinput::mouse::mnk_pad`); it stays for the player's identity and the
 //! physical pad. `LARP_LEGACY_PAD_KEYS=1` keeps the old binds (emergency).
+//!
+//! Routes by context (as on the classic PC layout, Q is the radio only in
+//! a vehicle; on foot Q is only cover): a binding may carry a route (column
+//! 15 (route): context hashes, any on, or `!` none on). Each (key, route) gets
+//! an alias, a virtual key of [`ALIAS_CODES`] (Windows assigns none of
+//! them, no keyboard sends one, the title's key table names none), as the
+//! pause's Esc is 0xE8: the routed slot is mapped on the alias, an unrouted
+//! slot of that key on the key AND on every alias of it. At the key's press
+//! `crate::nativekbm` sends the alias of the first route that holds with the
+//! contexts on now ([`route_param`]), else the key, and the release goes
+//! where the press went ([`RouteMemory`]). The remapping screen and the
+//! prompts still show the key (`larp_game::prompts::set_key_alias`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use crate::namehash::joaat;
@@ -62,8 +74,24 @@ const INVALID_SOURCE: u32 = 0xf000;
 const SEQ_DIRECT: u32 = 0x96d0_4da8;
 const MOUSE_FIRST: u32 = 0x1000;
 const MOUSE_END: u32 = 0x100a;
+/// The mouse's buttons (left, right, middle, 4, 5): they can be routed (the
+/// right button is "interact" with `INTERACT_LOCKON_VEH`'s prompt on screen).
+const MOUSE_BUTTONS_END: u32 = 0x1005;
 /// The pause actions: Esc there is "only outside the menus".
 const PAUSE_ACTIONS: [u32; 2] = [joaat("INPUT_FRONTEND_PAUSE"), joaat("INPUT_FRONTEND_PAUSE_ALTERNATE")];
+/// The aliases of the routes, in the order given: virtual keys Windows
+/// assigns to no key (0x97..=0x9F "Unassigned", the first nine as before;
+/// 0x3A..=0x40 "Undefined"; 0x0E..=0x0F "Unassigned": no keyboard or
+/// driver sends them; the title's key table, `crate::inputnames`, names
+/// none of them; test `aliases_are_no_real_key`). The list is
+/// `larp_game::prompts`' (the icon of each alias shows its key).
+pub(crate) const ALIAS_CODES: [u32; 18] =
+    [0x97, 0x98, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x0E, 0x0F];
+
+/// `param` is one of the aliases.
+pub(crate) fn is_alias(param: u32) -> bool {
+    ALIAS_CODES.contains(&param)
+}
 
 /// Which way a binding moves its action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +113,44 @@ impl Dir {
             Dir::Button => 1,
         }
     }
+}
+
+/// Where a binding's keys are live (column 15 (route)): with any of these
+/// contexts of the title on, or (`not`) with none of them on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub not: bool,
+    pub contexts: Vec<u32>,
+}
+
+impl Route {
+    /// `579FFAC8`, `!579FFAC8`, `A,B` (hashes in hex); `None` for empty or
+    /// malformed.
+    fn parse(text: &str) -> Option<Route> {
+        let (not, contexts) = parse_contexts(text.trim());
+        (!contexts.is_empty()).then_some(Route { not, contexts })
+    }
+
+    /// Whether the route holds with these contexts on (none known: none on,
+    /// so a `!` route holds and a plain one does not).
+    pub(crate) fn holds(&self, on: &[u32]) -> bool {
+        self.contexts.iter().any(|c| on.contains(c)) != self.not
+    }
+
+    pub(crate) fn text(&self) -> String {
+        let list = self.contexts.iter().map(|c| format!("{c:08X}")).collect::<Vec<_>>().join(",");
+        if self.not { format!("!{list}") } else { list }
+    }
+}
+
+/// `579FFAC8`, `!579FFAC8`, `A,B`: (`!`, the hashes).
+fn parse_contexts(text: &str) -> (bool, Vec<u32>) {
+    let t = text.trim();
+    let (not, rest) = match t.strip_prefix('!') {
+        Some(r) => (true, r),
+        None => (false, t),
+    };
+    (not, rest.split(',').filter_map(|h| u32::from_str_radix(h.trim(), 16).ok()).collect())
 }
 
 /// One binding: an action (or a direction of an axis action) and two keys.
@@ -130,6 +196,8 @@ pub struct Binding {
     /// (`botoes`, 14th column, optional): two bindings sharing one are the
     /// same pad button (the LB fires `TAB_LEFT` and `TAB_LEFT_ALT`).
     pub buttons: Vec<String>,
+    /// The route of the binding's keys (column 15 (route)); `None`: everywhere.
+    pub route: Option<Route>,
     /// The text the title drew with the action in a prompt (12th column): the display name of an action
     /// without an `INPUT_*` name; empty if none.
     pub prompt_name: String,
@@ -213,6 +281,131 @@ fn table() -> std::sync::MutexGuard<'static, Table> {
 }
 
 // ---------------------------------------------------------------------------
+// Routes by context: the aliases.
+// ---------------------------------------------------------------------------
+
+/// The aliases given so far: (key, route, alias), in the order given.
+static ALIASES: Mutex<Vec<(u32, Route, u32)>> = Mutex::new(Vec::new());
+static ALIASES_FULL_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// The alias of `key` on `route`, given on the first ask; `None` when the
+/// range is used up (the slot then stays on the key) or for the wheel, the
+/// mouse's axes and Esc (a mouse button reaches the mapper as the alias, a key).
+fn alias_for(key: u32, route: &Route) -> Option<u32> {
+    if (key >= 0x100 && !(MOUSE_FIRST..MOUSE_BUTTONS_END).contains(&key)) || key == KEY_ESCAPE || key == KEY_ESC_GAME || is_alias(key) {
+        return None;
+    }
+    let mut list = ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, _, alias)) = list.iter().find(|(k, r, _)| *k == key && r == route) {
+        return Some(alias);
+    }
+    let Some(&alias) = ALIAS_CODES.get(list.len()) else {
+        if !ALIASES_FULL_LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                key = %key_name(key),
+                route = %route.text(),
+                aliases = ALIAS_CODES.len(),
+                "keymap: route: no alias left (all used up): the key stays on its own parameter"
+            );
+        }
+        return None;
+    };
+    list.push((key, route.clone(), alias));
+    drop(list);
+    tracing::info!(
+        key = %key_name(key),
+        route = %route.text(),
+        alias = format_args!("{alias:#x}"),
+        "keymap: route by context: the key reaches the mapper as this alias while the route holds"
+    );
+    Some(alias)
+}
+
+/// Gives the aliases of every routed key of `bindings` (before planning or
+/// checking: an unrouted binding of a routed key goes on its context
+/// aliases too).
+fn register_routes(bindings: &[Binding]) {
+    for b in bindings {
+        if let Some(r) = &b.route {
+            for &k in b.keys.iter().flatten() {
+                alias_for(k, r);
+            }
+        }
+    }
+}
+
+
+/// The aliases of a key with their routes, in the order given (the first
+/// route that holds wins at a press).
+pub(crate) fn aliases_of_key(key: u32) -> Vec<(u32, Route)> {
+    ALIASES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(k, _, _)| *k == key)
+        .map(|(_, r, a)| (*a, r.clone()))
+        .collect()
+}
+
+/// The key an alias stands for.
+pub(crate) fn alias_key(param: u32) -> Option<u32> {
+    ALIASES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(_, _, a)| *a == param).map(|(k, _, _)| *k)
+}
+
+/// Some route has this key.
+pub(crate) fn has_routes(key: u32) -> bool {
+    ALIASES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(k, _, _)| *k == key)
+}
+
+/// The parameter a press of `key` goes to the mapper as: the alias of the
+/// first of its context routes that holds with the contexts `on`, else the
+/// key.
+pub(crate) fn route_param(key: u32, on: &[u32]) -> u32 {
+    aliases_of_key(key).into_iter().find(|(_, r)| r.holds(on)).map_or(key, |(alias, _)| alias)
+}
+
+/// The routed parameter of a binding's key (`None`: the key goes as itself):
+/// by its route.
+pub(crate) fn routed_param(b: &Binding, key: u32) -> Option<u32> {
+    b.route.as_ref().and_then(|r| alias_for(key, r))
+}
+
+/// The parameter chosen at each key's press, for its release (as Esc's
+/// route): a key held while the contexts change (into the car with Q held)
+/// is released where it was pressed.
+pub(crate) struct RouteMemory([AtomicU32; 0x100 + (MOUSE_BUTTONS_END - MOUSE_FIRST) as usize]);
+
+impl RouteMemory {
+    pub(crate) const fn new() -> Self {
+        Self([const { AtomicU32::new(0) }; 0x100 + (MOUSE_BUTTONS_END - MOUSE_FIRST) as usize])
+    }
+
+    /// The parameter of this press (chosen now, kept) or release (the kept
+    /// one; the key if no press was seen) of `key` (a key, or a mouse button
+    /// after the 256 keys).
+    pub(crate) fn param(&self, key: u32, pressed: bool, on: &[u32]) -> u32 {
+        let index = match key {
+            0..0x100 => key,
+            MOUSE_FIRST..MOUSE_BUTTONS_END => 0x100 + (key - MOUSE_FIRST),
+            _ => return key,
+        };
+        let Some(cell) = usize::try_from(index).ok().and_then(|i| self.0.get(i)) else {
+            return key;
+        };
+        if pressed {
+            let p = route_param(key, on);
+            cell.store(p, Ordering::Relaxed);
+            p
+        } else {
+            match cell.swap(0, Ordering::Relaxed) {
+                0 => key,
+                p => p,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Names.
 // ---------------------------------------------------------------------------
 
@@ -220,6 +413,16 @@ fn table() -> std::sync::MutexGuard<'static, Table> {
 pub fn key_name(param: u32) -> String {
     if param == KEY_ESC_GAME {
         return "KEY_ESC_GAME(0xe8)".to_owned();
+    }
+    if is_alias(param)
+        && let Some((key, route)) = ALIASES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(_, _, a)| *a == param)
+            .map(|(k, r, _)| (*k, r.clone()))
+    {
+        return format!("{}@{}({param:#x})", key_name(key), route.text());
     }
     inputnames::first_name(param).map_or_else(|| format!("{param:#x}"), str::to_owned)
 }
@@ -238,7 +441,7 @@ pub fn parse_key(name: &str) -> Option<u32> {
 pub fn bindable_keys() -> Vec<(u32, String)> {
     let mut out: Vec<(u32, String)> = (0u32..0x100)
         .chain(MOUSE_FIRST..MOUSE_END)
-        .filter(|&p| p != KEY_ESC_GAME)
+        .filter(|&p| p != KEY_ESC_GAME && !is_alias(p))
         .filter_map(|p| inputnames::first_name(p).map(|n| (p, n.to_owned())))
         .collect();
     out.dedup_by_key(|(p, _)| *p);
@@ -342,6 +545,7 @@ fn parse_default(text: &str) -> (Vec<Binding>, Vec<String>) {
                 .get(13)
                 .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect())
                 .unwrap_or_default(),
+            route: f.get(14).and_then(|v| Route::parse(v)),
             defaults,
             keys: defaults,
         });
@@ -505,6 +709,7 @@ fn load() -> Table {
             Err(_) => tracing::info!(path = %path.display(), "keymap: no user key mappings file (the table as is)"),
         }
     }
+    register_routes(&t.bindings);
     let c = conflicts_of(&t.bindings);
     {
         tracing::info!(
@@ -694,7 +899,8 @@ fn horn_and_interact(a: &Binding, b: &Binding, key: u32) -> bool {
 
 fn conflicts_of(bindings: &[Binding]) -> Vec<Conflict> {
     // By the key as it reaches the mapper (Esc of the game and of the menus
-    // differ).
+    // differ; a routed key: by its aliases, the unrouted bindings on all).
+    register_routes(bindings);
     let mut by_key: HashMap<u32, Vec<&Binding>> = HashMap::new();
     for b in bindings {
         for &k in &b.keys {
@@ -711,7 +917,7 @@ fn conflicts_of(bindings: &[Binding]) -> Vec<Conflict> {
         for (i, a) in list.iter().enumerate() {
             for b in &list[i + 1..] {
                 // Esc of the game: every binding there opens the pause.
-                let physical = if k == KEY_ESC_GAME { KEY_ESCAPE } else { k };
+                let physical = if k == KEY_ESC_GAME { KEY_ESCAPE } else { alias_key(k).unwrap_or(k) };
                 if k == KEY_ESC_GAME
                     || a.action_hash == b.action_hash
                     || apparent(a, b, physical).is_some()
@@ -795,17 +1001,23 @@ fn slot_param(b: &Binding, key: Option<u32>, mouse: bool) -> u32 {
         None => INVALID_SOURCE,
         Some(k) if (MOUSE_FIRST..MOUSE_END).contains(&k) && !mouse => INVALID_SOURCE,
         Some(KEY_ESCAPE) if PAUSE_ACTIONS.contains(&b.action_hash) || b.pad == "PAD_START" => KEY_ESC_GAME,
-        Some(k) => k,
+        Some(k) => routed_param(b, k).unwrap_or(k),
     }
 }
 
-/// Every parameter a binding's key reaches the mapper as.
+/// Every parameter a binding's key reaches the mapper as: its own (the
+/// alias if routed) and, for an unrouted key that other bindings route,
+/// each alias of that key (the key is live there too).
 fn slot_params(b: &Binding, key: Option<u32>, mouse: bool) -> Vec<u32> {
     let p = slot_param(b, key, mouse);
     if p == INVALID_SOURCE {
         return Vec::new();
     }
-    vec![p]
+    let mut out = vec![p];
+    if b.route.is_none() && p < 0x100 {
+        out.extend(aliases_of_key(p).into_iter().map(|(a, _)| a));
+    }
+    out
 }
 
 /// The slots and mappings for a resolver: `sequences(action)` are the
@@ -814,6 +1026,7 @@ fn slot_params(b: &Binding, key: Option<u32>, mouse: bool) -> Vec<u32> {
 pub(crate) fn plan(sequences: &dyn Fn(u32) -> Vec<u32>, stick: &dyn Fn(u32, u32) -> Option<u8>) -> Plan {
     let mouse = crate::input_gates::gates().kbm_mouse;
     let mut t = table();
+    register_routes(&t.bindings);
     let mut plan = Plan {
         slots: Vec::new(),
         mappings: Vec::new(),
@@ -903,15 +1116,26 @@ pub(crate) fn plan(sequences: &dyn Fn(u32) -> Vec<u32>, stick: &dyn Fn(u32, u32)
             if param == INVALID_SOURCE {
                 continue;
             }
-            let (named, source) = (named_key(&b.id, slot), source_key(&b.id, slot));
-            plan.slots.push(Slot {
-                named,
-                source,
-                param,
-                flags,
-            });
-            for &seq in &seqs {
-                plan.mappings.push((b.action_hash, seq, source, i));
+            // The slot's own parameter, then (an unrouted key that other
+            // bindings route) one more named source per alias of the key.
+            for (n, &param) in params.iter().enumerate() {
+                let (named, source) = if n == 0 {
+                    (named_key(&b.id, slot), source_key(&b.id, slot))
+                } else {
+                    (
+                        joaat(&format!("larp_kn_{}_{slot}_{param:x}", b.id)),
+                        joaat(&format!("larp_ks_{}_{slot}_{param:x}", b.id)),
+                    )
+                };
+                plan.slots.push(Slot {
+                    named,
+                    source,
+                    param,
+                    flags,
+                });
+                for &seq in &seqs {
+                    plan.mappings.push((b.action_hash, seq, source, i));
+                }
             }
         }
     }
@@ -924,13 +1148,30 @@ pub(crate) fn id_of(index: usize) -> String {
     table().bindings.get(index).map_or_else(String::new, |b| b.id.clone())
 }
 
+/// The bindings a key (as it reaches the mapper) is in, by id.
+pub(crate) fn bindings_on(param: u32) -> Vec<String> {
+    let mouse = crate::input_gates::gates().kbm_mouse;
+    table()
+        .bindings
+        .iter()
+        .filter(|b| b.keys.iter().any(|&k| k.is_some() && slot_params(b, k, mouse).contains(&param)))
+        .map(|b| b.id.clone())
+        .collect()
+}
+
 /// Some binding has this key (as it reaches the mapper).
 pub(crate) fn has_binding(param: u32) -> bool {
     let mouse = crate::input_gates::gates().kbm_mouse;
     table().bindings.iter().any(|b| b.keys.iter().any(|&k| k.is_some() && slot_params(b, k, mouse).contains(&param)))
 }
 
-#[cfg(test)]
+/// The actions Esc is a "back" of (rule R2, `crate::inputrules::esc_route`):
+/// a binding with `KEY_ESCAPE` that does not reach the mapper as the
+/// pause's 0xE8. From the keys in use, so a rebind follows.
+pub(crate) fn esc_cancel_actions() -> Vec<u32> {
+    esc_cancel_actions_of(&table().bindings)
+}
+
 fn esc_cancel_actions_of(bindings: &[Binding]) -> Vec<u32> {
     let mut out: Vec<u32> = bindings
         .iter()
@@ -1035,6 +1276,112 @@ mod tests {
         assert!(bad.is_empty(), "{bad:?}");
         let named = table.iter().find(|b| b.id == "INPUT_JUMP").expect("INPUT_JUMP");
         assert!(named.label.is_empty());
+    }
+
+    const KEY_Q: u32 = 0x51;
+    const KEY_F: u32 = 0x46;
+    const IN_VEHICLE: u32 = 0x579f_fac8;
+    const ON_FOOT: u32 = 0xf5a6_38b9;
+
+    /// Routes by context: Q of the car's radio reaches the mapper as
+    /// one alias in a vehicle, the cover's Q as another one elsewhere; an
+    /// unrouted Q binding is on both; a key without routes stays itself.
+    #[test]
+    fn route_chosen_by_context() {
+        let (bindings, bad) = parse_default(DEFAULT_TSV);
+        assert!(bad.is_empty(), "{bad:?}");
+        register_routes(&bindings);
+        let find = |id: &str| bindings.iter().find(|b| b.id == id).unwrap_or_else(|| panic!("{id} in the table"));
+        let radio = find("INPUT_VEH_OPEN_VEHICLE_MENU");
+        let cover = find("INPUT_COVER");
+        assert_eq!(radio.route.as_ref().map(Route::text).as_deref(), Some("579FFAC8"));
+        assert_eq!(cover.route.as_ref().map(Route::text).as_deref(), Some("!579FFAC8"));
+        let in_car = slot_param(radio, Some(KEY_Q), true);
+        let on_foot = slot_param(cover, Some(KEY_Q), true);
+        assert!(is_alias(in_car), "{in_car:#x}");
+        assert!(is_alias(on_foot), "{on_foot:#x}");
+        assert_ne!(in_car, on_foot);
+        assert_eq!(route_param(KEY_Q, &[IN_VEHICLE]), in_car);
+        assert_eq!(route_param(KEY_Q, &[ON_FOOT]), on_foot);
+        assert_eq!(route_param(KEY_Q, &[]), on_foot, "contexts not known: not in a vehicle");
+        assert_eq!(route_param(KEY_F, &[IN_VEHICLE]), KEY_F);
+        // An unrouted binding of Q (the parachute's brake) is on the key and both aliases.
+        if let Some(brake) = bindings.iter().find(|b| b.route.is_none() && b.keys.contains(&Some(KEY_Q))) {
+            let params = slot_params(brake, Some(KEY_Q), true);
+            assert!(params.contains(&KEY_Q) && params.contains(&in_car) && params.contains(&on_foot), "{}: {params:x?}", brake.id);
+        }
+        assert_eq!(alias_key(in_car), Some(KEY_Q));
+    }
+
+    /// The release goes where the press went, whatever the contexts then.
+    #[test]
+    fn release_goes_where_the_press_went() {
+        let (bindings, _) = parse_default(DEFAULT_TSV);
+        register_routes(&bindings);
+        let memory = RouteMemory::new();
+        let in_car = memory.param(KEY_Q, true, &[IN_VEHICLE]);
+        assert_ne!(in_car, KEY_Q);
+        assert_eq!(memory.param(KEY_Q, false, &[ON_FOOT]), in_car, "out of the car with Q held");
+        let on_foot = memory.param(KEY_Q, true, &[ON_FOOT]);
+        assert_ne!(on_foot, in_car);
+        assert_eq!(memory.param(KEY_Q, false, &[IN_VEHICLE]), on_foot, "into the car with Q held");
+        assert_eq!(memory.param(KEY_Q, false, &[IN_VEHICLE]), KEY_Q, "a release with no press kept: the key");
+        assert_eq!(memory.param(KEY_F, true, &[IN_VEHICLE]), KEY_F);
+        assert_eq!(memory.param(KEY_F, false, &[]), KEY_F);
+    }
+
+    /// The routes of column 15 name only contexts of `crate::inputrules`'
+    /// table: a route on a context the rules do not know would never hold.
+    #[test]
+    fn routes_name_known_contexts() {
+        let (bindings, bad) = parse_default(DEFAULT_TSV);
+        assert!(bad.is_empty(), "{bad:?}");
+        assert!(bindings.iter().any(|b| b.route.is_some()), "no route read");
+        let unknown: Vec<String> = bindings
+            .iter()
+            .filter_map(|b| b.route.as_ref().map(|r| (b, r)))
+            .flat_map(|(b, r)| r.contexts.iter().map(move |&h| (b, h)))
+            .filter(|&(_, h)| crate::inputrules::context(h).is_none())
+            .map(|(b, h)| format!("{} {h:08X}", b.id))
+            .collect();
+        assert!(unknown.is_empty(), "{unknown:?}");
+    }
+
+    /// No alias is a key a keyboard sends or the remapping screen offers:
+    /// the title's key table names none of them, none is a key Windows
+    /// gives a meaning (the ranges kept out, each with why), no row of the
+    /// default table uses one, and the nine first are the old 0x97..=0x9F
+    /// (the aliases given before keep their value).
+    #[test]
+    fn aliases_are_no_real_key() {
+        // Kept out (learn.microsoft.com "Virtual-Key Codes"):
+        let kept_out: [(std::ops::RangeInclusive<u32>, &str); 6] = [
+            (0x88..=0x8F, "Reserved (the UI navigation keys of newer SDKs, from the pad)"),
+            (0xC1..=0xC2, "Reserved: VK_ABNT_C1/C2 of the Brazilian ABNT2 keyboard"),
+            (0xC3..=0xDA, "VK_GAMEPAD_*: the pad's buttons"),
+            (0x92..=0x96, "OEM specific (0x92 = KEY_NUMPADEQUALS in the title's table)"),
+            (0xE8..=0xE8, "KEY_ESC_GAME: the pause's Esc"),
+            (0x00..=0x07, "the mouse's virtual keys and VK_CANCEL"),
+        ];
+        assert_eq!(ALIAS_CODES[..9], [0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f]);
+        for (i, &p) in ALIAS_CODES.iter().enumerate() {
+            assert!(p < 0x100 && p != KEY_ESCAPE && p != KEY_ESC_GAME, "{p:#x}");
+            assert!(!ALIAS_CODES[..i].contains(&p), "{p:#x} twice");
+            assert!(
+                (0x97..=0x9F).contains(&p) || (0x3A..=0x40).contains(&p) || (0x0E..=0x0F).contains(&p),
+                "{p:#x}: not in a range Windows leaves unassigned or undefined"
+            );
+            if let Some((_, why)) = kept_out.iter().find(|(r, _)| r.contains(&p)) {
+                panic!("{p:#x} is kept out: {why}");
+            }
+            assert!(inputnames::first_name(p).is_none(), "{p:#x} has a name in the title's key table");
+        }
+        assert!(bindable_keys().iter().all(|(p, _)| !is_alias(*p)));
+        let (bindings, _) = parse_default(DEFAULT_TSV);
+        assert!(
+            bindings.iter().all(|b| b.keys.iter().flatten().all(|k| !is_alias(*k))),
+            "a key of the table is an alias"
+        );
     }
 
     /// Measured in a test run: with only OnFoot on top, one F gave INPUT_ENTER and

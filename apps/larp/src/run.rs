@@ -258,6 +258,11 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
 
+    // The input-context probe (`LARP_CONTEXT_PROBE=1`, log only; off by
+    // default; build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::contextprobe::install(image.base()) };
+
     // The key table's mappings in the title's control data
     // (`LARP_NATIVE_KEYMAP=1`; off by default; build 1.0.2.1 only), before
     // the title runs.

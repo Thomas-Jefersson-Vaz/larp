@@ -48,6 +48,7 @@ pub mod menumappings;
 pub mod inputrules;
 pub mod vehicle;
 pub mod actionnames;
+pub mod contextprobe;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

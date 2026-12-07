@@ -61,8 +61,8 @@
 //!    device's `KEY_*` and the virtual pad's `PAD_*` of the control the key
 //!    is bound to in `controls.ini`). With `LARP_NATIVE_KEYMAP=1`
 //!    (`crate::keymap`, N3 + N5) the keys act by action in the mapper and the
-//!    virtual pad's binds are off: Esc is sent as the pause's key 0xE8, keys
-//!    without a binding are counted, and the
+//!    virtual pad's binds are off: Esc is sent as the pause's key 0xE8 while
+//!    no menu context is on, keys without a binding are counted, and the
 //!    summary must show `both_paths=0`.
 //! 2. A detour on the device's update `0x5457890`: counts the calls; with
 //!    `LARP_NATIVE_KBM_MOUSE=1` it does the update itself: the same key loop
@@ -464,6 +464,8 @@ type ListenerFn = unsafe extern "C" fn(usize, *const Event);
 
 /// In place of `TICK`: ours, then the title's update.
 unsafe extern "C" fn tick_hook() {
+    // The slots' tops before the update (the contexts on now): first.
+    crate::contextprobe::tick();
     if *NATIVE_ON {
         native_tick();
     }
@@ -498,6 +500,7 @@ pub(crate) unsafe fn install_tick(base: usize) -> bool {
         return false;
     }
     let _ = BASE.compare_exchange(0, base, Ordering::AcqRel, Ordering::Acquire);
+    input_state::set_mapper_lock(base + LOCK, base + UNLOCK, base + MAPPER_LOCK);
     // SAFETY: the caller's promise; whole instructions without branches or
     // RIP-relative operands, at the function's entry.
     match unsafe {
@@ -807,6 +810,10 @@ unsafe extern "C" fn kbm_listener(context: usize, event: *const Event) {
         }
         0x1000 => {
             COUNTS.mouse.fetch_add(1, Ordering::Relaxed);
+            // A mouse button with a route: its alias, as a key.
+            if crate::keymap::live() && crate::keymap::has_routes(param) {
+                keymap_key(&mut e, param, pressed);
+            }
         }
         0x2000 => {
             COUNTS.cursor.fetch_add(1, Ordering::Relaxed);
@@ -845,20 +852,84 @@ unsafe extern "C" fn kbm_listener(context: usize, event: *const Event) {
 // The keys by action (`crate::keymap`, `LARP_NATIVE_KEYMAP=1`).
 // ---------------------------------------------------------------------------
 
+/// Where the Esc held now went: `KEY_ESCAPE` (a menu: back one screen) or
+/// `KEY_ESC_GAME` (the game: the pause), chosen when it was pressed.
+static ESC_ROUTE: AtomicU32 = AtomicU32::new(crate::keymap::KEY_ESCAPE);
+static ESC_TO_MENU: AtomicU64 = AtomicU64::new(0);
+static ESC_TO_GAME: AtomicU64 = AtomicU64::new(0);
 /// Keys pressed that no binding has, this window and lines so far.
 static UNBOUND_SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static UNBOUND_LINES: AtomicU64 = AtomicU64::new(0);
 const UNBOUND_LINES_MAX: u64 = 12;
 
-/// A key of the device on its way to the mapper: Esc goes as the pause's
-/// key (a screen's back by Esc comes with the title's contexts); a key with
-/// no binding is counted.
-fn keymap_key(e: &mut Event, vk: u32, pressed: bool) {
+/// Where Esc goes now (`KEY_ESCAPE` = a screen's "back", `KEY_ESC_GAME` =
+/// the pause) and why. Rule R2 from the title's data and the contexts on
+/// (`crate::contextprobe`); while those are not read (no mapper hook), the
+/// pause.
+pub(crate) fn esc_route() -> (u32, String) {
     use crate::keymap::{KEY_ESCAPE, KEY_ESC_GAME};
+    if let Some(route) = crate::contextprobe::esc_route_now() {
+        let param = if route.is_some() { KEY_ESCAPE } else { KEY_ESC_GAME };
+        return (param, format!("rule R2 (data): {}", crate::contextprobe::esc_route_text(Some(route))));
+    }
+    (KEY_ESC_GAME, "the title's contexts are not read yet: the pause".to_owned())
+}
+
+/// The contexts on now for the routes by context (rule R1 of
+/// `crate::contextprobe`; before it is read, the slots' tops and the asks).
+fn contexts_on() -> Vec<u32> {
+    crate::contextprobe::active_contexts().unwrap_or_else(|| crate::contextprobe::contexts_now(250_000))
+}
+
+/// The parameter each routed key's press went as, for its release.
+static KEY_ROUTES: crate::keymap::RouteMemory = crate::keymap::RouteMemory::new();
+static ROUTE_LINES: AtomicU64 = AtomicU64::new(0);
+const ROUTE_LINES_MAX: u64 = 24;
+
+/// A key of the device on its way to the mapper: Esc goes where
+/// [`esc_route`] says (a line per press); a key with no binding is counted.
+fn keymap_key(e: &mut Event, vk: u32, pressed: bool) {
+    use crate::keymap::KEY_ESCAPE;
     let mut param = vk;
     if vk == KEY_ESCAPE {
-        param = KEY_ESC_GAME;
-        e.id = (KEY_ESC_GAME << 8) | (e.id & 0xff);
+        let route = if pressed {
+            let (route, why) = esc_route();
+            ESC_ROUTE.store(route, Ordering::Relaxed);
+            let menu = route == KEY_ESCAPE;
+            if menu {
+                ESC_TO_MENU.fetch_add(1, Ordering::Relaxed);
+            } else {
+                ESC_TO_GAME.fetch_add(1, Ordering::Relaxed);
+            }
+            tracing::info!(
+                why = %why,
+                sent_as = %crate::keymap::key_name(route),
+                actions = %crate::keymap::bindings_on(route).join(","),
+                frame = larp_gpu::frame::current(),
+                "keymap: Esc pressed: {}",
+                if menu { "a screen's back (its cancel)" } else { "the pause" }
+            );
+            route
+        } else {
+            ESC_ROUTE.load(Ordering::Relaxed)
+        };
+        param = route;
+        e.id = (route << 8) | (e.id & 0xff);
+    } else if crate::keymap::has_routes(vk) {
+        // A key routed by context (Q is the radio only in a vehicle): the
+        // alias chosen at the press; the release goes there too.
+        let routed = KEY_ROUTES.param(vk, pressed, &contexts_on());
+        if pressed && ROUTE_LINES.fetch_add(1, Ordering::Relaxed) < ROUTE_LINES_MAX {
+            tracing::info!(
+                key = %crate::keymap::key_name(vk),
+                sent_as = %crate::keymap::key_name(routed),
+                actions = %crate::keymap::bindings_on(routed).join(","),
+                frame = larp_gpu::frame::current(),
+                "keymap: routed key pressed (the route by context that holds now)"
+            );
+        }
+        param = routed;
+        e.id = (routed << 8) | (e.id & 0xff);
     }
     if pressed && !crate::keymap::has_binding(param) {
         set_bit(&UNBOUND_SEEN, param as usize & 0xff);
@@ -1126,8 +1197,10 @@ fn summary(base: usize) {
             keymap_live = crate::keymap::live(),
             pad_keys_off = crate::keymap::pad_keys_off(),
             legacy_pad_keys = crate::keymap::legacy_pad_keys(),
+            esc_to_menu = ESC_TO_MENU.swap(0, Ordering::Relaxed),
+            esc_to_game = ESC_TO_GAME.swap(0, Ordering::Relaxed),
             keys_without_action = %names(&keys_of(unbound)),
-            "keymap: the last ~5 s (both_paths in the line below must be 0)"
+            "keymap: the last ~5 s (Esc routes: menu = back, game = pause; both_paths in the line below must be 0)"
         );
     }
     let (physical, mapper, duplicates, lost) = take_delivery();

@@ -32,7 +32,8 @@ One row per action, or stick direction, that has a default key. 16 positional co
 | 11 | pad sources | Hashes of the action's named pad sources; rows sharing one are the same pad button |
 | 12, 13 | — | unused, empty |
 | 14 | pad buttons | The digital pad buttons of all the action's sources |
-| 15, 16 | routes | Empty here; the routes are added with the parts that read them |
+| 15 | route | Optional. Context hashes (any on) or `!hashes` (none on): the key reaches the action only there (`routes_name_known_contexts` checks the hashes) |
+| 16 | prompt route | Empty here |
 
 How the keys were chosen. Column 5 gives the rule, first match wins:
 

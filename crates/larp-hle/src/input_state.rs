@@ -2,18 +2,18 @@
 //! and reads the others' here, so no module reads another's internals.
 //!
 //! The modules then depend on each other one way only (`crate::keymap` <
-//! `crate::menumappings`), and
+//! `crate::contextprobe` < `crate::menumappings`), and
 //! the actions that would close a loop are called by the mapper's tick
 //! (`crate::nativekbm`), in the order the title's update needs them.
 //!
 //! - The device (`crate::nativekbm`): attached to the mapper, its update
-//!   ours, the tick placed.
+//!   ours, the tick placed, the mapper's lock.
 //! - The window's mouse (written on the window's thread by [`note_message`]):
 //!   the cursor over the client area, the buttons, the wheel, the focus.
 //!
 //! Nothing here reads the title's memory or calls the title.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -28,6 +28,10 @@ static ATTACHED: AtomicBool = AtomicBool::new(false);
 static UPDATE_OURS: AtomicBool = AtomicBool::new(false);
 /// The tick is in the mapper's update.
 static TICK_IN: AtomicBool = AtomicBool::new(false);
+/// The title's lock and unlock functions and the mapper's lock (0: unknown).
+static LOCK_FN: AtomicUsize = AtomicUsize::new(0);
+static UNLOCK_FN: AtomicUsize = AtomicUsize::new(0);
+static MAPPER_LOCK: AtomicUsize = AtomicUsize::new(0);
 
 /// The keyboard+mouse device is in one of the mapper's slots (its keys
 /// reach the mapper: `crate::keymap`).
@@ -61,6 +65,40 @@ pub(crate) fn tick_placed() -> bool {
 
 pub(crate) fn set_tick_placed() {
     TICK_IN.store(true, Ordering::Release);
+}
+
+type LockFn = unsafe extern "C" fn(usize);
+
+/// The title's lock functions and the mapper's lock, once their bytes were
+/// compared (`crate::nativekbm::install_tick`).
+pub(crate) fn set_mapper_lock(lock: usize, unlock: usize, mapper_lock: usize) {
+    LOCK_FN.store(lock, Ordering::Relaxed);
+    UNLOCK_FN.store(unlock, Ordering::Relaxed);
+    MAPPER_LOCK.store(mapper_lock, Ordering::Release);
+}
+
+/// Runs `f` with the mapper's lock held (the title's lock functions; the
+/// lock is recursive, and the tick runs where the title takes it next);
+/// `None`: the lock is not known (no tick).
+pub(crate) fn with_mapper_lock<R>(f: impl FnOnce() -> R) -> Option<R> {
+    let at = MAPPER_LOCK.load(Ordering::Acquire);
+    if at == 0 {
+        return None;
+    }
+    // SAFETY: the title's lock functions, whose bytes were compared before
+    // `set_mapper_lock`.
+    let (lock, unlock) = unsafe {
+        (
+            std::mem::transmute::<usize, LockFn>(LOCK_FN.load(Ordering::Relaxed)),
+            std::mem::transmute::<usize, LockFn>(UNLOCK_FN.load(Ordering::Relaxed)),
+        )
+    };
+    // SAFETY: the title's mapper lock, taken and given back on this thread.
+    unsafe { lock(at) };
+    let r = f();
+    // SAFETY: as above.
+    unsafe { unlock(at) };
+    Some(r)
 }
 
 // ---------------------------------------------------------------------------

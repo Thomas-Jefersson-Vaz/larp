@@ -55,6 +55,9 @@
 //!    many groups as needed), calls `0x41c7c00` for that set and `0x41c8330`
 //!    once per source of ours, puts the real root back and calls `0x5895ff0`
 //!    so the listeners rebuild.
+//! 2. A detour on `0x41cb9e0`: before the title applies the event queue (the
+//!    mapper's lock held), the title's list of active contexts is read
+//!    (`crate::contextprobe`, rule R1).
 //!
 //! The code bytes of build 1.0.2.1 are compared before anything is written
 //! or called; another build gets no hook and a warning. Hook pattern ported
@@ -125,6 +128,13 @@ const NOTIFY_CODE: [u8; 0x10] = [
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40, 0x8b, 0x59, 0x3c, 0x48, 0x85,
 ];
 
+/// The mapper applies its event queue (no arguments), detoured.
+const PROCESS_EVENTS: usize = 0x041c_b9e0;
+const PROCESS_EVENTS_PROLOGUE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+const PROCESS_EVENTS_CODE: [u8; 0x18] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x78,
+    0xc5, 0xf8, 0x29, 0x7c, 0x24, 0x60, 0xc5, 0xf8,
+];
 
 /// The parsed control data's size, and where its maps are.
 const ROOT_SIZE: usize = 0x98;
@@ -370,13 +380,14 @@ type CompileFn = unsafe extern "C" fn(usize);
 type ActivateSetFn = unsafe extern "C" fn(usize, u32);
 type BuildSourceFn = unsafe extern "C" fn(usize, u32, *const SourceItem, u32, usize);
 type NotifyFn = unsafe extern "C" fn(usize);
+type ProcessEventsFn = unsafe extern "C" fn();
 
 /// `LARP_NATIVE_KEYMAP=1` (`crate::keymap`): the keys by action.
 static KEYS_ON: LazyLock<bool> = LazyLock::new(crate::keymap::requested);
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_COMPILE: AtomicUsize = AtomicUsize::new(0);
-
+static ORIGINAL_PROCESS: AtomicUsize = AtomicUsize::new(0);
 static INJECTIONS: AtomicU64 = AtomicU64::new(0);
 static DATA: LazyLock<Mutex<Data>> = LazyLock::new(|| Mutex::new(build_data()));
 
@@ -758,6 +769,19 @@ fn is_key_source(source: u32) -> bool {
     KEY_SOURCES.lock().unwrap_or_else(|e| e.into_inner()).contains(&source)
 }
 
+// ---------------------------------------------------------------------------
+// The event queue.
+// ---------------------------------------------------------------------------
+
+/// In place of `PROCESS_EVENTS`: the title's list of active contexts read,
+/// then the title's function.
+unsafe extern "C" fn process_events_hook() {
+    // Under the mapper's lock, as the title's list of active contexts wants.
+    crate::contextprobe::poll_active_contexts();
+    let original = ORIGINAL_PROCESS.load(Ordering::Acquire);
+    // SAFETY: the detour stored the copy before the hook could be reached.
+    unsafe { std::mem::transmute::<usize, ProcessEventsFn>(original)() };
+}
 
 // ---------------------------------------------------------------------------
 // Install.
@@ -779,7 +803,7 @@ fn bytes_match(base: usize, rva: usize, expected: &[u8]) -> bool {
     unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) == expected }
 }
 
-/// Places the compile detour when `LARP_NATIVE_KEYMAP=1` and every function and
+/// Places the two detours when `LARP_NATIVE_KEYMAP=1` and every function and
 /// reference used is build 1.0.2.1's.
 ///
 /// # Safety
@@ -788,7 +812,7 @@ pub unsafe fn install(base: usize) {
     if !*KEYS_ON {
         return;
     }
-    let checks: [(&str, usize, &[u8]); 7] = [
+    let checks: [(&str, usize, &[u8]); 8] = [
         ("1c82440 (compile sources)", COMPILE, &COMPILE_CODE),
         (
             "1c82602 (its call of 41c8330)",
@@ -807,6 +831,12 @@ pub unsafe fn install(base: usize) {
             &BUILD_SOURCE_CODE,
         ),
         ("5895ff0 (notify)", NOTIFY, &NOTIFY_CODE),
+
+        (
+            "41cb9e0 (apply event queue)",
+            PROCESS_EVENTS,
+            &PROCESS_EVENTS_CODE,
+        ),
         ("named-source chain", NAMED_CHAIN[0].0, NAMED_CHAIN[0].1),
     ];
     let bad = checks
@@ -853,6 +883,25 @@ pub unsafe fn install(base: usize) {
         ),
         Err(e) => {
             tracing::warn!(error = %e, "menu mappings: compile hook not placed: no mappings");
+            return;
+        }
+    }
+    // SAFETY: as above.
+    match unsafe {
+        larp_loader::detour(
+            base + PROCESS_EVENTS,
+            &PROCESS_EVENTS_PROLOGUE,
+            &[],
+            process_events_hook as *const () as usize,
+            &ORIGINAL_PROCESS,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            at = format_args!("{:#x}", PREFERRED + PROCESS_EVENTS),
+            "menu mappings: hook placed on the mapper's event queue (the title's list of active contexts is read there)"
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "menu mappings: event hook not placed: the contexts on are read from the slots' tops only")
         }
     }
 }
