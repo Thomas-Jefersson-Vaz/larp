@@ -297,6 +297,16 @@ pub fn run(
     // before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::promptroute::install(image.base()) };
+    // The mouse on the menus' items (`LARP_MENU_POINTER`; on by default with
+    // `LARP_MENU_CURSOR=1`; build 1.0.2.1 only), after the other hooks on the
+    // same vtables (`larp_hle::vtslot`), before the title runs.
+    // ORDER: before the prompt icons and the key-mapping page. The pointer
+    // compares the code bytes of the title's UI functions it calls (the
+    // hotkey handler 0x2331730 among them) and refuses everything if one
+    // differs; `keymapscreen` detours that handler, so installed after it the
+    // pointer would see the detour's jump and stay off with the page on.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::menupointer::install(image.base()) };
     // The prompts show the key of their action with the keyboard in use
     // (`LARP_PROMPT_ICONS`; off by default; build 1.0.2.1 only), after the
     // native kbm, before the last input and the title run.
@@ -346,11 +356,6 @@ pub fn run(
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
-    // The mouse on the menus' items (`LARP_MENU_POINTER`; on by default with
-    // `LARP_MENU_CURSOR=1`; build 1.0.2.1 only), after the other hooks on the
-    // same vtables (`larp_hle::vtslot`), before the title runs.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::menupointer::install(image.base()) };
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
@@ -414,6 +419,21 @@ fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::
 
 fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> bool {
     env.map_or(setting == Some("on"), |value| value == "1")
+}
+
+#[cfg(test)]
+mod install_order_tests {
+    /// The menu pointer compares the code bytes of the title's UI functions
+    /// it calls and stays off if one differs; `keymapscreen` detours one of
+    /// them (the hotkey handler `0x2331730`). So the pointer installs first.
+    #[test]
+    fn the_menu_pointer_installs_before_the_key_mapping_page() {
+        let source = include_str!("run.rs");
+        let at = |call: &str| source.find(call).unwrap_or_else(|| panic!("{call} not found in run.rs"));
+        let pointer = at("larp_hle::menupointer::install(image.base())");
+        assert!(pointer < at("larp_hle::keymapscreen::install(image.base())"));
+        assert!(pointer < at("larp_hle::prompticons::install(image.base())"));
+    }
 }
 
 #[cfg(test)]

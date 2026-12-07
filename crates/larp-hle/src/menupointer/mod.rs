@@ -2045,62 +2045,81 @@ pub unsafe fn install(base: usize) {
             return;
         }
         let size = image_size(base);
-        let code_ok = bytes_match(base, FOCUS_NEAREST, &FOCUS_NEAREST_CODE)
-            && bytes_match(base, NAV_STEP, &NAV_STEP_CODE)
-            && bytes_match(base, NAV_STEP_BYTES_AT, &NAV_STEP_BYTES_CODE)
-            && bytes_match(base, NAV_STEP_TYPE_CMP, &NAV_STEP_TYPE_CMP_CODE)
-            && bytes_match(base, STEP_MESSAGE_TYPE_ID, &STEP_MESSAGE_TYPE.to_le_bytes())
-            && STEP_MESSAGE_SLOTS.iter().enumerate().all(|(i, &f)| {
-                bytes_match(base, STEP_MESSAGE_VTABLE + i * 8, &((base + f) as u64).to_le_bytes())
-            })
-            && bytes_match(base, DROP_BRANCH, &DROP_BRANCH_CODE)
-            && bytes_match(base, SET_HOVERED, &SET_HOVERED_CODE)
-            && bytes_match(base, SEL_TYPE_READ, &SEL_TYPE_READ_CODE)
-            && bytes_match(base, TAB_TYPE_READ, &TAB_TYPE_READ_CODE)
-            && bytes_match(base, RANGED_TYPE_READ, &RANGED_TYPE_READ_CODE)
-            && bytes_match(base, ACTIVATE, &ACTIVATE_CODE)
-            && bytes_match(base, CONTROL_TYPE_READ, &CONTROL_TYPE_READ_CODE)
-            && bytes_match(base, TAB_APPLY, &TAB_APPLY_CODE)
-            && bytes_match(base, ADJ_TYPE_READ, &ADJ_TYPE_READ_CODE)
-            && bytes_match(base, ADJ_MESSAGE_TYPE, &ADJ_MESSAGE_TYPE_CODE)
-            && bytes_match(base, TAB_PREV, &TAB_PREV_CODE)
-            && bytes_match(base, TAB_NEXT, &TAB_NEXT_CODE)
-            && HANDLERS.iter().zip(HANDLER_CODES.iter()).all(|(&f, c)| bytes_match(base, f, c))
-            && bytes_match(base, RANGED_STEP, &RANGED_STEP_CODE)
-            && bytes_match(base, RANGED_SET, &RANGED_SET_CODE)
-            && bytes_match(base, ITEM_UNFOCUSED, &ITEM_UNFOCUSED_CODE)
-            && bytes_match(base, ITEM_FOCUSED, &ITEM_FOCUSED_CODE)
-            && bytes_match(base, FOCUS_TYPE_READ, &FOCUS_TYPE_READ_CODE)
-            && bytes_match(base, BEHAVIOUR_FIND, &BEHAVIOUR_FIND_CODE)
-            && bytes_match(base, ITEM_KEEPS_FOCUS, &ITEM_KEEPS_FOCUS_CODE)
-            && bytes_match(base, WIDGET_RECT, &WIDGET_RECT_CODE)
-            && bytes_match(base, WIDGET_CHILDREN, &WIDGET_CHILDREN_CODE)
-            && bytes_match(base, WIDGET_FOCUSABLE, &WIDGET_FOCUSABLE_CODE)
-            && bytes_match(base, NAV_WIDGET_FOCUSABLE, &NAV_WIDGET_FOCUSABLE_CODE)
-            && bytes_match(base, FUNCTOR_MANAGER, &FUNCTOR_MANAGER_CODE)
-            && bytes_match(base, EMPTY_FUNCTION, &[0xc3])
-            && bytes_match(base, AS_WIDGET, &AS_WIDGET_CODE)
-            && bytes_match(base, WIDGET_TYPE_READ, &WIDGET_TYPE_READ_CODE)
-            && bytes_match(base, TAB_HEADER_TYPE_READ, &TAB_HEADER_TYPE_READ_CODE)
-            && bytes_match(base, TAB_ITEM_TYPE_READ, &TAB_ITEM_TYPE_READ_CODE)
-            && bytes_match(base, TAB_SELECT, &TAB_SELECT_CODE)
-            && bytes_match(base, TAB_NEXT_VISIBLE, &TAB_NEXT_VISIBLE_CODE)
-            && bytes_match(base, TAB_PREV_VISIBLE, &TAB_PREV_VISIBLE_CODE)
-            && bytes_match(base, ACCEPT_TYPE_READ, &ACCEPT_TYPE_READ_CODE)
+        // Every code byte check (a function's entry, a type id, a vtable slot):
+        // the first that differs is named in the warning.
+        let plain: &[(usize, &[u8])] = &[
+            (FOCUS_NEAREST, &FOCUS_NEAREST_CODE),
+            (NAV_STEP, &NAV_STEP_CODE),
+            (NAV_STEP_BYTES_AT, &NAV_STEP_BYTES_CODE),
+            (NAV_STEP_TYPE_CMP, &NAV_STEP_TYPE_CMP_CODE),
+            (STEP_MESSAGE_TYPE_ID, &STEP_MESSAGE_TYPE.to_le_bytes()),
+            (DROP_BRANCH, &DROP_BRANCH_CODE),
+            (SET_HOVERED, &SET_HOVERED_CODE),
+            (SEL_TYPE_READ, &SEL_TYPE_READ_CODE),
+            (TAB_TYPE_READ, &TAB_TYPE_READ_CODE),
+            (RANGED_TYPE_READ, &RANGED_TYPE_READ_CODE),
+            (ACTIVATE, &ACTIVATE_CODE),
+            (CONTROL_TYPE_READ, &CONTROL_TYPE_READ_CODE),
+            (TAB_APPLY, &TAB_APPLY_CODE),
+            (ADJ_TYPE_READ, &ADJ_TYPE_READ_CODE),
+            (ADJ_MESSAGE_TYPE, &ADJ_MESSAGE_TYPE_CODE),
+            (TAB_PREV, &TAB_PREV_CODE),
+            (TAB_NEXT, &TAB_NEXT_CODE),
+            (RANGED_STEP, &RANGED_STEP_CODE),
+            (RANGED_SET, &RANGED_SET_CODE),
+            (ITEM_UNFOCUSED, &ITEM_UNFOCUSED_CODE),
+            (ITEM_FOCUSED, &ITEM_FOCUSED_CODE),
+            (FOCUS_TYPE_READ, &FOCUS_TYPE_READ_CODE),
+            (BEHAVIOUR_FIND, &BEHAVIOUR_FIND_CODE),
+            (ITEM_KEEPS_FOCUS, &ITEM_KEEPS_FOCUS_CODE),
+            (WIDGET_RECT, &WIDGET_RECT_CODE),
+            (WIDGET_CHILDREN, &WIDGET_CHILDREN_CODE),
+            (WIDGET_FOCUSABLE, &WIDGET_FOCUSABLE_CODE),
+            (NAV_WIDGET_FOCUSABLE, &NAV_WIDGET_FOCUSABLE_CODE),
+            (FUNCTOR_MANAGER, &FUNCTOR_MANAGER_CODE),
+            (EMPTY_FUNCTION, &[0xc3]),
+            (AS_WIDGET, &AS_WIDGET_CODE),
+            (WIDGET_TYPE_READ, &WIDGET_TYPE_READ_CODE),
+            (TAB_HEADER_TYPE_READ, &TAB_HEADER_TYPE_READ_CODE),
+            (TAB_ITEM_TYPE_READ, &TAB_ITEM_TYPE_READ_CODE),
+            (TAB_SELECT, &TAB_SELECT_CODE),
+            (TAB_NEXT_VISIBLE, &TAB_NEXT_VISIBLE_CODE),
+            (TAB_PREV_VISIBLE, &TAB_PREV_VISIBLE_CODE),
+            (ACCEPT_TYPE_READ, &ACCEPT_TYPE_READ_CODE),
             // The type ids are joaat of the class names (initialized data).
-            && bytes_match(base, TAB_HEADER_TYPE_ID, &0xc717_cd6e_u32.to_le_bytes())
-            && bytes_match(base, TAB_ITEM_TYPE_ID, &0x0966_3b0d_u32.to_le_bytes())
-            && bytes_match(base, ACCEPT_TYPE_ID, &0x4557_a5df_u32.to_le_bytes())
-            && bytes_match(base, RESET_SINGLE_TYPE_ID, &0x8e7c_f5a6_u32.to_le_bytes())
-            && bytes_match(base, MENU_OPTION_TYPE_ID, &MENU_OPTION_TYPE_VALUE.to_le_bytes())
-            && bytes_match(base, FOCUSED_WIDGET, &FOCUSED_WIDGET_CODE);
+            (TAB_HEADER_TYPE_ID, &0xc717_cd6e_u32.to_le_bytes()),
+            (TAB_ITEM_TYPE_ID, &0x0966_3b0d_u32.to_le_bytes()),
+            (ACCEPT_TYPE_ID, &0x4557_a5df_u32.to_le_bytes()),
+            (RESET_SINGLE_TYPE_ID, &0x8e7c_f5a6_u32.to_le_bytes()),
+            (MENU_OPTION_TYPE_ID, &MENU_OPTION_TYPE_VALUE.to_le_bytes()),
+            (FOCUSED_WIDGET, &FOCUSED_WIDGET_CODE),
+        ];
+        let first_bad = plain
+            .iter()
+            .find(|&&(rva, code)| !bytes_match(base, rva, code))
+            .map(|&(rva, _)| rva)
+            .or_else(|| {
+                STEP_MESSAGE_SLOTS.iter().enumerate().find_map(|(i, &f)| {
+                    let at = STEP_MESSAGE_VTABLE + i * 8;
+                    (!bytes_match(base, at, &((base + f) as u64).to_le_bytes())).then_some(at)
+                })
+            })
+            .or_else(|| HANDLERS.iter().zip(HANDLER_CODES.iter()).find(|&(&f, c)| !bytes_match(base, f, c)).map(|(&f, _)| f));
+        let code_ok = first_bad.is_none();
         let Some(sections) = sections_of(base) else {
             tracing::warn!("menu pointer: the title's .text/.rdata not found: no mouse on the menus' items");
             return;
         };
         // The widget class's own IsA must have the shape our class test relies on.
+        if let Some(rva) = first_bad {
+            tracing::warn!(
+                at = format_args!("{:#x}", PREFERRED + rva),
+                "menu pointer: these bytes are not build 1.0.2.1's (another build, or a detour another module placed first: the pointer installs before them): no mouse on the menus' items"
+            );
+            return;
+        }
         if !code_ok || NAV_VTABLE + 0x100 > size || !isa_shaped(&sections, (base + WIDGET_ISA) as u64) {
-            tracing::warn!("menu pointer: not build 1.0.2.1's code: no mouse on the menus' items");
+            tracing::warn!("menu pointer: not build 1.0.2.1's code (the widget class test): no mouse on the menus' items");
             return;
         }
         // The tab bar's own input object (LB/RB's path): its handler, its
