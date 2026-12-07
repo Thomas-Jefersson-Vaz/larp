@@ -294,6 +294,7 @@ static MOTION_Y: AtomicI32 = AtomicI32::new(0);
 
 /// `gameinput::mouse` hands every raw relative motion here.
 pub(crate) fn add_motion(dx: i32, dy: i32) {
+    crate::lastinput::note_raw_motion(dx, dy);
     if *MOUSE_ON {
         MOTION_X.fetch_add(dx, Ordering::Relaxed);
         MOTION_Y.fetch_add(dy, Ordering::Relaxed);
