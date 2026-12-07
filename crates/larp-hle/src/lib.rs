@@ -42,6 +42,7 @@ pub mod runtime;
 pub mod input_state;
 pub mod nativekbm;
 pub mod mapmouse;
+pub mod menucursor;
 pub mod memcheck;
 pub mod settings;
 pub mod menumappings;

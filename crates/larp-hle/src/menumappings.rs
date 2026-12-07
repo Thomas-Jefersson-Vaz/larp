@@ -1,7 +1,6 @@
-//! The keys by action in the title's own input mapper (`crate::keymap`,
-//! `LARP_NATIVE_KEYMAP=1`; build 1.0.2.1, RVAs from the preferred base
-//! `0x140000000`): the mappings of the key table put into the title's
-//! compiled control data.
+//! Mouse mappings for the menu cursor actions
+//! (only the `INPUT_CURSOR_*` actions; build 1.0.2.1, RVAs from the
+//! preferred base `0x140000000`). Off by default: `LARP_MENU_MAPPINGS=1`.
 //!
 //! What the title has, read from the 1.0.2.1 binary and its control data
 //! (`common.rpf` entry `000002_3557263f88ce0394.#mt`, root `hash_317C413E`,
@@ -50,24 +49,41 @@
 //! What this module does (all through the title's own functions):
 //! 1. A detour on `0x1c82440`: after the title's compile, for each resolver
 //!    with data loaded, it points `resolver[0]` for a moment at a copy of the
-//!    root whose set map holds a set of ours (`larp_keys`) and whose
-//!    named-source map holds two named + compiled sources per binding (as
-//!    many groups as needed), calls `0x41c7c00` for that set and `0x41c8330`
-//!    once per source of ours, puts the real root back and calls `0x5895ff0`
-//!    so the listeners rebuild.
-//! 2. A detour on `0x41cb9e0`: before the title applies the event queue (the
-//!    mapper's lock held), the title's list of active contexts is read
-//!    (`crate::contextprobe`, rule R1).
+//!    root whose set map holds one set of ours (the 19 mappings below) and
+//!    whose named-source map holds our 9 mouse sources, calls `0x41c7c00`
+//!    for that set and `0x41c8330` once per source of ours, puts the real
+//!    root back and calls `0x5895ff0` so the listeners rebuild. Every action
+//!    is logged with its mapping count before/after and the source it got
+//!    (`INVALID_SOURCE -> CURSOR_X`...).
+//! 2. A detour on `0x41cb9e0`: before the title applies the event queue, the
+//!    mouse (from `crate::menucursor`, the window's messages) is queued with
+//!    `0x41c94d0` as a device would: `CURSOR_X/Y` (share of the client area,
+//!    0..1: the keyboard+mouse update sends the cursor as pixels times
+//!    `1/width`) when they change, `MOUSE_LEFT/RIGHT/MIDDLE/EXTRABTN1/2` on
+//!    press/let go, the wheel as one press and let go per notch. The device
+//!    index in the events is the attached gamepad's (byte `0xab7a0e8`), so
+//!    the title's "last device used" stays the pad (the console build has no
+//!    keyboard icons). Only while the mouse is let go, the window has the
+//!    focus, the map and the `F10` menu are closed (`menucursor` rules);
+//!    otherwise the buttons are let go once and nothing more is sent.
 //!
-//! The code bytes of build 1.0.2.1 are compared before anything is written
-//! or called; another build gets no hook and a warning. Hook pattern ported
-//! from Darner (GPL-3.0, TrustNo1, git.gtahub.st/trustno1/Darner, release
-//! v2026.12.04.01); this module is under the same licence.
+//! 3. With `LARP_NATIVE_KEYMAP=1` (`crate::keymap`, alone or with the
+//!    above) the same compile detour also puts in the keys by action: a
+//!    second set of ours (`larp_keys`) and two named + compiled sources per
+//!    binding (the named-source map grows to as many groups as needed).
+//!
+//! Hook patterns as `crate::menucursor` (the code bytes of build 1.0.2.1 are
+//! compared before anything is written or called; another build gets no
+//! hook and a warning), whose mouse handling is ported from Darner (GPL-3.0,
+//! TrustNo1, git.gtahub.st/trustno1/Darner, release v2026.12.04.01); this
+//! module is under the same licence.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
 
+use crate::input_state::{self, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_X1, BUTTON_X2, MouseNow};
 use crate::namehash::joaat;
 
 const PREFERRED: usize = 0x1_4000_0000;
@@ -128,6 +144,29 @@ const NOTIFY_CODE: [u8; 0x10] = [
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40, 0x8b, 0x59, 0x3c, 0x48, 0x85,
 ];
 
+/// The mapper's device listener: queues one event (`rcx` = mapper, `rdx` = event).
+const QUEUE_EVENT: usize = 0x041c_94d0;
+const QUEUE_EVENT_CODE: [u8; 0x20] = [
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8d, 0x71, 0x08, 0x48, 0x89, 0xcb, 0x48, 0x89,
+    0xd7, 0x48, 0x89, 0xf1, 0xe8, 0x57, 0xb6, 0xe3, 0xfb, 0x8b, 0x83, 0xc0, 0x26, 0x00, 0x00, 0x85,
+];
+/// Where the title hands `QUEUE_EVENT` to a device (`lea rax, [rip - 0x1d3b897]; mov [rcx], rax; ret`).
+const LISTENER_SETTER: usize = 0x05f0_4d60;
+const LISTENER_SETTER_CODE: [u8; 11] = [
+    0x48, 0x8d, 0x05, 0x69, 0x47, 0x2c, 0xfe, 0x48, 0x89, 0x01, 0xc3,
+];
+/// The mapper object, as `0x41c9310` gives it to the device (`lea rax, [rip + 0x69ae6ef]`).
+const MAPPER: usize = 0x0ab7_7b90;
+const MAPPER_REF: usize = 0x041c_949a;
+const MAPPER_REF_CODE: [u8; 7] = [0x48, 0x8d, 0x05, 0xef, 0xe6, 0x9a, 0x06];
+/// The device index of the mapper's first slot (`mov r9b, [rip + 0x69b0d9e]` in `0x41c9310`).
+const SLOT0_DEVICE: usize = 0x0ab7_a0e8;
+const SLOT0_REF: usize = 0x041c_9343;
+const SLOT0_REF_CODE: [u8; 7] = [0x44, 0x8a, 0x0d, 0x9e, 0x0d, 0x9b, 0x06];
+/// The device list (32 pointers) and the keyboard+mouse device.
+const DEVICES: usize = 0x09ab_14c8;
+const KBM_DEVICE: usize = 0x09ab_1bc0;
+
 /// The mapper applies its event queue (no arguments), detoured.
 const PROCESS_EVENTS: usize = 0x041c_b9e0;
 const PROCESS_EVENTS_PROLOGUE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
@@ -145,7 +184,17 @@ const RESOLVER_COMPILED: usize = 0x18;
 const RESOLVER_ACTIONS: usize = 0x28;
 const RESOLVER_LAYOUT: usize = 0x48;
 
-/// The parameter of no source (the parameter table at `0x65efe60`).
+/// The parameters (the parameter table at `0x65efe60`).
+const MOUSE_LEFT: u32 = 0x1000;
+const MOUSE_RIGHT: u32 = 0x1001;
+const MOUSE_MIDDLE: u32 = 0x1002;
+const MOUSE_EXTRABTN1: u32 = 0x1003;
+const MOUSE_EXTRABTN2: u32 = 0x1004;
+const MOUSE_WHEEL_UP: u32 = 0x1008;
+const MOUSE_WHEEL_DOWN: u32 = 0x1009;
+const CURSOR_X: u32 = 0x2000;
+const CURSOR_Y: u32 = 0x2001;
+const CURSOR_ACCEPT: u32 = 0x2002;
 const INVALID_SOURCE: u32 = 0xf000;
 
 /// Sequences of the data: `NONZERO` (918 of the 1,154 mappings, the
@@ -153,6 +202,145 @@ const INVALID_SOURCE: u32 = 0xf000;
 const SEQ_DIRECT: u32 = 0x96d0_4da8;
 const SEQ_DOUBLE: u32 = 0xfbe1_582a;
 
+/// Event flags as the devices send them (`0x43a1890`, `0xa75a50`).
+const EVENT_VALUE: u32 = 3;
+const EVENT_PRESSED: u32 = 3 | 4;
+const EVENT_RELEASED: u32 = 3 | 8;
+
+const SUMMARY_EVERY_US: u64 = 5_000_000;
+
+/// One mouse source of ours: its name hash, parameters, and the key of the
+/// compiled source that lists it.
+struct Source {
+    name: &'static str,
+    param: u32,
+    param2: u32,
+}
+
+const SOURCES: [Source; 9] = [
+    Source {
+        name: "CURSOR_X",
+        param: CURSOR_X,
+        param2: INVALID_SOURCE,
+    },
+    Source {
+        name: "CURSOR_Y",
+        param: CURSOR_Y,
+        param2: INVALID_SOURCE,
+    },
+    Source {
+        name: "MOUSE_LEFT",
+        param: MOUSE_LEFT,
+        param2: CURSOR_ACCEPT,
+    },
+    Source {
+        name: "MOUSE_RIGHT",
+        param: MOUSE_RIGHT,
+        param2: INVALID_SOURCE,
+    },
+    Source {
+        name: "MOUSE_MIDDLE",
+        param: MOUSE_MIDDLE,
+        param2: INVALID_SOURCE,
+    },
+    Source {
+        name: "MOUSE_WHEEL_UP",
+        param: MOUSE_WHEEL_UP,
+        param2: INVALID_SOURCE,
+    },
+    Source {
+        name: "MOUSE_WHEEL_DOWN",
+        param: MOUSE_WHEEL_DOWN,
+        param2: INVALID_SOURCE,
+    },
+    Source {
+        name: "MOUSE_EXTRABTN1",
+        param: MOUSE_EXTRABTN1,
+        param2: INVALID_SOURCE,
+    },
+    Source {
+        name: "MOUSE_EXTRABTN2",
+        param: MOUSE_EXTRABTN2,
+        param2: INVALID_SOURCE,
+    },
+];
+const S_X: usize = 0;
+const S_Y: usize = 1;
+const S_LEFT: usize = 2;
+const S_RIGHT: usize = 3;
+const S_MIDDLE: usize = 4;
+const S_WHEEL_UP: usize = 5;
+const S_WHEEL_DOWN: usize = 6;
+const S_X1: usize = 7;
+const S_X2: usize = 8;
+
+/// The mappings of ours: the default PC layout's ones (`GameMenuMouse`/`FrontendMenu`):
+/// X/Y = mouse position, accept = left, cancel = right, scroll = wheel,
+/// scroll click = middle, forward/backward = mouse buttons 1/2 (`EXTRABTN1/2`).
+const MAPPINGS: [(&str, u32, usize); 19] = [
+    ("INPUT_CURSOR_X", SEQ_DIRECT, S_X),
+    ("INPUT_CURSOR_Y", SEQ_DIRECT, S_Y),
+    ("INPUT_CURSOR_ACCEPT", SEQ_DIRECT, S_LEFT),
+    ("INPUT_CURSOR_ACCEPT_HOLD", SEQ_DIRECT, S_LEFT),
+    ("INPUT_CURSOR_ACCEPT_DOUBLE_CLICK", SEQ_DOUBLE, S_LEFT),
+    ("INPUT_CURSOR_CANCEL", SEQ_DIRECT, S_RIGHT),
+    ("INPUT_CURSOR_CANCEL_HOLD", SEQ_DIRECT, S_RIGHT),
+    ("INPUT_CURSOR_CANCEL_DOUBLE_CLICK", SEQ_DOUBLE, S_RIGHT),
+    ("INPUT_CURSOR_SCROLL_UP", SEQ_DIRECT, S_WHEEL_UP),
+    ("INPUT_CURSOR_SCROLL_DOWN", SEQ_DIRECT, S_WHEEL_DOWN),
+    ("INPUT_CURSOR_SCROLL_CLICK", SEQ_DIRECT, S_MIDDLE),
+    ("INPUT_CURSOR_SCROLL_HOLD", SEQ_DIRECT, S_MIDDLE),
+    ("INPUT_CURSOR_SCROLL_DOUBLE_CLICK", SEQ_DOUBLE, S_MIDDLE),
+    ("INPUT_CURSOR_FORWARD_CLICK", SEQ_DIRECT, S_X1),
+    ("INPUT_CURSOR_FORWARD_HOLD", SEQ_DIRECT, S_X1),
+    ("INPUT_CURSOR_FORWARD_DOUBLE_CLICK", SEQ_DOUBLE, S_X1),
+    ("INPUT_CURSOR_BACKWARD_CLICK", SEQ_DIRECT, S_X2),
+    ("INPUT_CURSOR_BACKWARD_HOLD", SEQ_DIRECT, S_X2),
+    ("INPUT_CURSOR_BACKWARD_DOUBLE_CLICK", SEQ_DOUBLE, S_X2),
+];
+
+// The action hashes the engine's PC version natives use (femga's table), checked here.
+const _: () = assert!(joaat("INPUT_CURSOR_X") == 0xd6c4_ecdc);
+const _: () = assert!(joaat("INPUT_CURSOR_ACCEPT") == 0x9d2a_ea88);
+const _: () = assert!(joaat("INPUT_CURSOR_CANCEL") == 0x2756_8539);
+const _: () = assert!(joaat("INPUT_CURSOR_SCROLL_UP") == 0x6280_0c92);
+const _: () = assert!(joaat("INPUT_CURSOR_SCROLL_DOWN") == 0x8bde_7443);
+// And one the data names (`Action` of `INPUT_FRONTEND_AXIS_X` = 0xFB56DD5B).
+const _: () = assert!(joaat("INPUT_FRONTEND_AXIS_X") == 0xfb56_dd5b);
+
+/// Our set's hash, and the hashes of our named and compiled sources.
+const SET_NAME: &str = "larp_menu_mappings";
+fn named_key(i: usize) -> u32 {
+    joaat(&format!("larp_named_{}", SOURCES[i].name))
+}
+fn source_key(i: usize) -> u32 {
+    joaat(&format!("larp_source_{}", SOURCES[i].name))
+}
+/// An action of our mappings: a name (`INPUT_*`, its joaat) or, for an
+/// action of the title without a name, its hash as the data holds it (`0x...`).
+fn action_hash(name: &str) -> u32 {
+    name.strip_prefix("0x")
+        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        .unwrap_or_else(|| joaat(name))
+}
+
+
+fn param_name(param: u32) -> &'static str {
+    match param {
+        MOUSE_LEFT => "MOUSE_LEFT",
+        MOUSE_RIGHT => "MOUSE_RIGHT",
+        MOUSE_MIDDLE => "MOUSE_MIDDLE",
+        MOUSE_EXTRABTN1 => "MOUSE_EXTRABTN1",
+        MOUSE_EXTRABTN2 => "MOUSE_EXTRABTN2",
+        MOUSE_WHEEL_UP => "MOUSE_WHEEL_UP",
+        MOUSE_WHEEL_DOWN => "MOUSE_WHEEL_DOWN",
+        CURSOR_X => "CURSOR_X",
+        CURSOR_Y => "CURSOR_Y",
+        CURSOR_ACCEPT => "CURSOR_ACCEPT",
+        INVALID_SOURCE => "INVALID_SOURCE",
+        _ => "?",
+    }
+}
 
 // ---------------------------------------------------------------------------
 // The data of ours, in the layout of the title's maps.
@@ -216,12 +404,16 @@ struct MapHeader {
 #[repr(C, align(16))]
 struct FakeRoot([u8; ROOT_SIZE]);
 
-/// Our data, built at each injection from the key table (`crate::keymap`).
-/// The title reads it only during the injection.
+/// Our data; the mouse part is built once, the keys' part (`crate::keymap`)
+/// at each injection. The title reads it only during the injection.
 struct Data {
+    /// Kept alive: the set's entry points at it.
+    _mappings: Vec<Mapping>,
     sets: Box<SetGroup>,
+    items: Box<[SourceItem; SOURCES.len()]>,
     root: Box<FakeRoot>,
-    /// The named-source map with the keys' slots.
+    set_key: u32,
+    /// The named-source map with the mouse sources and the keys' slots.
     named_all: Vec<NamedGroup>,
     /// The keys' set (`larp_keys`): its mappings and its sources' items.
     key_mappings: Vec<Mapping>,
@@ -264,10 +456,30 @@ fn build_named_map(entries: &[[u32; 3]]) -> Vec<NamedGroup> {
     map
 }
 
+/// The mappings of ours this run: `{action, sequence, source}`.
+fn active_mappings() -> &'static [(&'static str, u32, usize)] {
+    static LIST: LazyLock<Vec<(&'static str, u32, usize)>> = LazyLock::new(|| MAPPINGS.to_vec());
+    &LIST
+}
+
+/// The sources the active mappings use (each compiled once).
+fn used_sources() -> Vec<usize> {
+    (0..SOURCES.len()).filter(|&i| active_mappings().iter().any(|&(_, _, s)| s == i)).collect()
+}
+
 // SAFETY: plain data; the raw pointer inside points into the same struct's boxes.
 unsafe impl Send for Data {}
 
 fn build_data() -> Data {
+    let mappings: Vec<Mapping> = active_mappings()
+        .iter()
+        .map(|&(action, sequence, source)| Mapping {
+            action: action_hash(action),
+            sequence,
+            source: source_key(source),
+        })
+        .collect();
+    let set_key = joaat(SET_NAME);
     let empty = SetEntry {
         key: 0,
         pad: 0,
@@ -275,12 +487,35 @@ fn build_data() -> Data {
         count: 0,
         items: std::ptr::null(),
     };
+    let mut sets = Box::new(SetGroup {
+        control: [0x80; 16],
+        entries: [empty; 16],
+    });
+    sets.control[0] = (set_key & 0x7f) as u8;
+    sets.entries[0] = SetEntry {
+        key: set_key,
+        pad: 0,
+        capacity: mappings.len() as u32,
+        count: mappings.len() as u32,
+        items: mappings.as_ptr(),
+    };
+    let mut items = Box::new(
+        [SourceItem {
+            named: 0,
+            named2: 0,
+            flags: 0,
+            pad: [0; 3],
+        }; SOURCES.len()],
+    );
+    for (i, item) in items.iter_mut().enumerate() {
+        item.named = named_key(i);
+    }
     Data {
-        sets: Box::new(SetGroup {
-            control: [0x80; 16],
-            entries: [empty; 16],
-        }),
+        _mappings: mappings,
+        sets,
+        items,
         root: Box::new(FakeRoot([0; ROOT_SIZE])),
+        set_key,
         named_all: Vec::new(),
         key_mappings: Vec::new(),
         key_items: Vec::new(),
@@ -380,20 +615,42 @@ type CompileFn = unsafe extern "C" fn(usize);
 type ActivateSetFn = unsafe extern "C" fn(usize, u32);
 type BuildSourceFn = unsafe extern "C" fn(usize, u32, *const SourceItem, u32, usize);
 type NotifyFn = unsafe extern "C" fn(usize);
+type QueueEventFn = unsafe extern "C" fn(usize, *const Event);
 type ProcessEventsFn = unsafe extern "C" fn();
 
+/// `LARP_MENU_MAPPINGS=1`: the `INPUT_CURSOR_*` mappings and the
+/// mouse events.
+static MAPPINGS_ON: LazyLock<bool> = LazyLock::new(|| crate::input_gates::gates().menu_mappings);
 /// `LARP_NATIVE_KEYMAP=1` (`crate::keymap`): the keys by action.
 static KEYS_ON: LazyLock<bool> = LazyLock::new(crate::keymap::requested);
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_COMPILE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_PROCESS: AtomicUsize = AtomicUsize::new(0);
+/// The mappings went into a resolver at least once.
+static INJECTED: AtomicBool = AtomicBool::new(false);
+/// The events go to the mapper (the queue detour is in).
+static EVENTS_LIVE: AtomicBool = AtomicBool::new(false);
 static INJECTIONS: AtomicU64 = AtomicU64::new(0);
 static DATA: LazyLock<Mutex<Data>> = LazyLock::new(|| Mutex::new(build_data()));
 
 thread_local! {
     static INSIDE: Cell<bool> = const { Cell::new(false) };
 }
+
+/// The mouse goes to the title's mapper now.
+pub(crate) fn live() -> bool {
+    *MAPPINGS_ON && EVENTS_LIVE.load(Ordering::Relaxed) && INJECTED.load(Ordering::Relaxed)
+}
+
+/// Tells the other modules (`crate::input_state::menu_mappings_live`) once
+/// the mouse goes to the title's mapper.
+fn note_live() {
+    if live() {
+        input_state::set_menu_mappings_live();
+    }
+}
+
 
 /// In place of `COMPILE`: the title's compile, then ours.
 unsafe extern "C" fn compile_hook(resolver: usize) {
@@ -450,8 +707,9 @@ unsafe fn pad_axis_flags(resolver: usize, root: usize, action: u32, axis: u32) -
     }
 }
 
-/// Adds the keys' set and sources (`crate::keymap`) to `resolver` through
-/// the title's functions.
+/// Adds our sets and sources to `resolver` through the title's functions:
+/// the menu set (`INPUT_CURSOR_*`; `LARP_MENU_MAPPINGS`) and the keys'
+/// set (`crate::keymap`; `LARP_NATIVE_KEYMAP`).
 ///
 /// # Safety
 /// `resolver` is the resolver the title just compiled, on its thread.
@@ -479,17 +737,21 @@ unsafe fn inject(resolver: usize) {
         }
         return;
     }
+    let menu = *MAPPINGS_ON;
     let keys = *KEYS_ON;
     let mut data = DATA.lock().unwrap_or_else(|e| e.into_inner());
+    let used: Vec<usize> = if menu { used_sources() } else { Vec::new() };
+    let mappings: &[(&str, u32, usize)] = if menu { active_mappings() } else { &[] };
 
     // The keys' slots and mappings, from the title's own mappings of each
     // action (its sequences; a stick's flags) read before ours go in.
     let plan = keys.then(|| {
+        let ours_sources: std::collections::HashSet<u32> = (0..SOURCES.len()).map(source_key).collect();
         let sequences = |action: u32| -> Vec<u32> {
             // SAFETY: the resolver, by contract.
             let mut seqs: Vec<u32> = unsafe { action_pairs(resolver, action) }
                 .into_iter()
-                .filter(|&(_, source)| !is_key_source(source))
+                .filter(|&(_, source)| !ours_sources.contains(&source) && !is_key_source(source))
                 .map(|(seq, _)| seq)
                 .collect();
             seqs.sort_unstable();
@@ -506,9 +768,10 @@ unsafe fn inject(resolver: usize) {
     }
 
     // Ours must be new to the resolver.
-    let clash = plan
+    let clash = used
         .iter()
-        .flat_map(|p| p.slots.iter().map(|s| (format!("key slot {:#010x}", s.named), s.source)))
+        .map(|&i| (SOURCES[i].name.to_owned(), source_key(i)))
+        .chain(plan.iter().flat_map(|p| p.slots.iter().map(|s| (format!("key slot {:#010x}", s.named), s.source))))
         // SAFETY: the resolver, by contract.
         .find(|&(_, key)| unsafe { compiled_len(resolver, key) }.is_some());
     if let Some((what, key)) = clash {
@@ -519,13 +782,23 @@ unsafe fn inject(resolver: usize) {
         );
         return;
     }
+    let before: Vec<usize> = mappings
+        .iter()
+        // SAFETY: the resolver, by contract.
+        .map(|&(action, _, _)| unsafe { action_pairs(resolver, action_hash(action)) }.len())
+        .collect();
+
     // The copy of the root with our two maps.
     // SAFETY: the root is the title's 0x98-byte control data.
     unsafe {
         std::ptr::copy_nonoverlapping(root as *const u8, data.root.0.as_mut_ptr(), ROOT_SIZE);
     }
-    // The named sources: the keys' slots.
-    let mut named_entries: Vec<[u32; 3]> = Vec::new();
+    // The named sources: the mouse's, then the keys' slots.
+    let mut named_entries: Vec<[u32; 3]> = SOURCES
+        .iter()
+        .enumerate()
+        .map(|(i, s)| [named_key(i), s.param, s.param2])
+        .collect();
     if let Some(plan) = &plan {
         named_entries.extend(plan.slots.iter().map(|s| [s.named, s.param, INVALID_SOURCE]));
         data.key_mappings = plan
@@ -546,13 +819,13 @@ unsafe fn inject(resolver: usize) {
     }
     data.named_all = build_named_map(&named_entries);
     let key_set_key = data.key_set_key;
-    // The set map: the keys' set.
+    // The set map: the menu set (slot 0, built once) and the keys' set.
     {
         let key_count = data.key_mappings.len() as u32;
         let key_items = data.key_mappings.as_ptr();
         let sets = &mut *data.sets;
-        sets.control[0] = 0x80;
-        sets.entries[0] = SetEntry {
+        sets.control[1] = 0x80;
+        sets.entries[1] = SetEntry {
             key: 0,
             pad: 0,
             capacity: 0,
@@ -560,8 +833,8 @@ unsafe fn inject(resolver: usize) {
             items: std::ptr::null(),
         };
         if plan.is_some() {
-            sets.control[0] = (key_set_key & 0x7f) as u8;
-            sets.entries[0] = SetEntry {
+            sets.control[1] = (key_set_key & 0x7f) as u8;
+            sets.entries[1] = SetEntry {
                 key: key_set_key,
                 pad: 0,
                 capacity: key_count,
@@ -578,7 +851,7 @@ unsafe fn inject(resolver: usize) {
     };
     let sets = MapHeader {
         groups: 1,
-        count: u32::from(plan.is_some()),
+        count: 1 + u32::from(plan.is_some()),
         data: &*data.sets as *const SetGroup as usize,
     };
     let fake = data.root.0.as_mut_ptr() as usize;
@@ -601,6 +874,12 @@ unsafe fn inject(resolver: usize) {
     // copies what it keeps into its own allocations).
     unsafe {
         (resolver as *mut usize).write(fake);
+        if menu {
+            activate(resolver, data.set_key);
+            for &i in &used {
+                build(resolver, 1, &data.items[i], source_key(i), 0);
+            }
+        }
         if let Some(plan) = &plan {
             activate(resolver, key_set_key);
             for (item, slot) in data.key_items.iter().zip(&plan.slots) {
@@ -610,7 +889,50 @@ unsafe fn inject(resolver: usize) {
         (resolver as *mut usize).write(root);
     }
 
+    let first = !INJECTED.swap(true, Ordering::Relaxed);
+    note_live();
     let n = INJECTIONS.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut missing = 0usize;
+    for (i, &(action, sequence, source)) in mappings.iter().enumerate() {
+        let key = source_key(source);
+        // SAFETY: the resolver, by contract.
+        let pairs = unsafe { action_pairs(resolver, action_hash(action)) };
+        let ours = pairs.contains(&(sequence, key));
+        let compiled = unsafe { compiled_len(resolver, key) };
+        if !ours || compiled.is_none() {
+            missing += 1;
+            tracing::warn!(
+                action,
+                in_action_map = ours,
+                compiled = ?compiled,
+                "menu mappings: a mapping of ours is not in the resolver after adding it"
+            );
+        } else if first {
+            let s = &SOURCES[source];
+            tracing::info!(
+                action,
+                mappings_before = before[i],
+                mappings_after = pairs.len(),
+                source = format_args!(
+                    "INVALID_SOURCE -> {}{}",
+                    param_name(s.param),
+                    if s.param2 == INVALID_SOURCE {
+                        String::new()
+                    } else {
+                        format!(" + {}", param_name(s.param2))
+                    }
+                ),
+                sequence = if sequence == SEQ_DOUBLE {
+                    "PRESSED,PRESSED (0xfbe1582a)"
+                } else {
+                    "NONZERO (0x96d04da8)"
+                },
+                flags = data.items[source].flags,
+                compiled_params = compiled.unwrap_or(0),
+                "menu mappings: mapping added"
+            );
+        }
+    }
     // The keys: every mapping in the action's map and every source compiled.
     let mut key_missing = 0usize;
     if let Some(plan) = &plan {
@@ -644,6 +966,17 @@ unsafe fn inject(resolver: usize) {
     drop(data);
     // SAFETY: the title's function; the resolver is whole again.
     unsafe { notify(resolver) };
+    if menu && (first || missing != 0 || n <= 4) {
+        tracing::info!(
+            resolver = format_args!("{resolver:#x}"),
+            root = format_args!("{root:#x}"),
+            layout = format_args!("{layout:#x}"),
+            injection = n,
+            mappings = mappings.len(),
+            missing,
+            "menu mappings: INPUT_CURSOR_* mappings added after the title compiled its control data; listeners told"
+        );
+    }
     if let Some(plan) = &plan {
         static KEY_LINES: AtomicU64 = AtomicU64::new(0);
         if key_missing != 0 || KEY_LINES.fetch_add(1, Ordering::Relaxed) < 4 {
@@ -727,6 +1060,7 @@ fn sequence_label(seq: u32) -> String {
 /// # Safety
 /// `resolver` is the resolver the title just compiled, on its thread.
 unsafe fn log_sequences(resolver: usize, plan: &crate::keymap::Plan) {
+    let ours: std::collections::HashSet<u32> = (0..SOURCES.len()).map(source_key).collect();
     let mut logged = SEQUENCES_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
     for name in SEQUENCE_REPORT {
         let action = joaat(name);
@@ -734,7 +1068,7 @@ unsafe fn log_sequences(resolver: usize, plan: &crate::keymap::Plan) {
         let pairs = unsafe { action_pairs(resolver, action) };
         let pad: Vec<String> = pairs
             .iter()
-            .filter(|&&(_, src)| !is_key_source(src))
+            .filter(|&&(_, src)| !ours.contains(&src) && !is_key_source(src))
             .map(|&(seq, src)| format!("{} on {src:#010x}", sequence_label(seq)))
             .collect();
         let key: Vec<String> = pairs
@@ -746,7 +1080,7 @@ unsafe fn log_sequences(resolver: usize, plan: &crate::keymap::Plan) {
             })
             .collect();
         let pad_seqs: std::collections::BTreeSet<u32> =
-            pairs.iter().filter(|&&(_, src)| !is_key_source(src)).map(|&(q, _)| q).collect();
+            pairs.iter().filter(|&&(_, src)| !ours.contains(&src) && !is_key_source(src)).map(|&(q, _)| q).collect();
         let key_seqs: std::collections::BTreeSet<u32> =
             pairs.iter().filter(|&&(_, src)| is_key_source(src)).map(|&(q, _)| q).collect();
         let line = format!("{} | {}", pad.join("; "), key.join("; "));
@@ -770,18 +1104,232 @@ fn is_key_source(source: u32) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// The event queue.
+// The events.
 // ---------------------------------------------------------------------------
 
-/// In place of `PROCESS_EVENTS`: the title's list of active contexts read,
-/// then the title's function.
+/// A device event as the title's devices build it.
+#[repr(C)]
+struct Event {
+    id: u32,
+    flags: u32,
+    zero: u32,
+    value: f32,
+}
+
+/// What was last sent, per button, and the cursor.
+struct Sent {
+    buttons: u8,
+    wheel_up_down: bool,
+    wheel_down_down: bool,
+    x: f32,
+    y: f32,
+    have_xy: bool,
+}
+
+static SENT: Mutex<Sent> = Mutex::new(Sent {
+    buttons: 0,
+    wheel_up_down: false,
+    wheel_down_down: false,
+    x: -1.0,
+    y: -1.0,
+    have_xy: false,
+});
+static EVENTS_SENT: AtomicU64 = AtomicU64::new(0);
+static PRESSES_SENT: AtomicU64 = AtomicU64::new(0);
+static UPDATES_OURS: AtomicU64 = AtomicU64::new(0);
+static UPDATES_KEPT: AtomicU64 = AtomicU64::new(0);
+static NEXT_SUMMARY_US: AtomicU64 = AtomicU64::new(0);
+static LOGGED_FIRST_EVENT: AtomicBool = AtomicBool::new(false);
+
+fn now_us() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_micros() as u64
+}
+
+fn read_u8(rva: usize) -> u8 {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: an RVA inside the mapped image (checked at install).
+    unsafe { ((base + rva) as *const u8).read() }
+}
+
+/// The device index the events carry: the mapper's first slot's (the
+/// user's pad), else the keyboard+mouse device's place in the device list.
+fn device_index() -> u8 {
+    let slot0 = read_u8(SLOT0_DEVICE);
+    if slot0 != 0xff {
+        return slot0;
+    }
+    let base = BASE.load(Ordering::Acquire);
+    (0..32u8)
+        .find(|&i| {
+            // SAFETY: the 32-pointer device list inside the image.
+            unsafe {
+                ((base + DEVICES + i as usize * 8) as *const usize).read() == base + KBM_DEVICE
+            }
+        })
+        .unwrap_or(0xff)
+}
+
+/// In place of `PROCESS_EVENTS`: the mouse queued, then the title's function.
 unsafe extern "C" fn process_events_hook() {
     // Under the mapper's lock, as the title's list of active contexts wants.
     crate::contextprobe::poll_active_contexts();
+    crate::menucursor::watch_state();
+    if live() {
+        if input_state::delivers_mouse() {
+            // The keyboard+mouse device sends the real mouse itself
+            // (`LARP_NATIVE_KBM_MOUSE=1`): no events of ours (no duplicate).
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    frame = larp_gpu::frame::current(),
+                    "menu mappings: the keyboard+mouse device delivers the mouse (LARP_NATIVE_KBM_MOUSE): no mouse events of ours from now on"
+                );
+            }
+        } else {
+            push_mouse();
+        }
+    }
     let original = ORIGINAL_PROCESS.load(Ordering::Acquire);
     // SAFETY: the detour stored the copy before the hook could be reached.
     unsafe { std::mem::transmute::<usize, ProcessEventsFn>(original)() };
 }
+
+fn push_mouse() {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: the title's listener's address (bytes compared at install).
+    let queue = unsafe { std::mem::transmute::<usize, QueueEventFn>(base + QUEUE_EVENT) };
+    let device = device_index();
+    let send = |param: u32, flags: u32, value: f32| {
+        let event = Event {
+            id: (param << 8) | device as u32,
+            flags,
+            zero: 0,
+            value,
+        };
+        // SAFETY: the title's listener (bytes compared at install), called
+        // on the mapper's thread inside its update (its lock is recursive).
+        unsafe { queue(base + MAPPER, &event) };
+        EVENTS_SENT.fetch_add(1, Ordering::Relaxed);
+        if flags == EVENT_PRESSED {
+            PRESSES_SENT.fetch_add(1, Ordering::Relaxed);
+        }
+        if !LOGGED_FIRST_EVENT.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                source = param_name(param),
+                flags = format_args!("{flags:#x}"),
+                value,
+                device,
+                frame = larp_gpu::frame::current(),
+                "menu mappings: first mouse event queued to the input mapper"
+            );
+        }
+    };
+    let mouse = input_state::mouse_now();
+    let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+    const BUTTONS: [(u8, u32); 5] = [
+        (BUTTON_LEFT, MOUSE_LEFT),
+        (BUTTON_RIGHT, MOUSE_RIGHT),
+        (BUTTON_MIDDLE, MOUSE_MIDDLE),
+        (BUTTON_X1, MOUSE_EXTRABTN1),
+        (BUTTON_X2, MOUSE_EXTRABTN2),
+    ];
+    let ours = mouse.why_not.is_none();
+    if ours {
+        UPDATES_OURS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        UPDATES_KEPT.fetch_add(1, Ordering::Relaxed);
+    }
+    let want = if ours { mouse.down | mouse.pressed } else { 0 };
+    for (bit, param) in BUTTONS {
+        let down = want & bit != 0;
+        let was = sent.buttons & bit != 0;
+        if down && !was {
+            send(param, EVENT_PRESSED, 1.0);
+            sent.buttons |= bit;
+        } else if !down && was {
+            send(param, EVENT_RELEASED, 0.0);
+            sent.buttons &= !bit;
+        }
+    }
+    // The wheel: a press and a let go per notch, one step per update.
+    let s = &mut *sent;
+    for (is_down, up, param) in [
+        (&mut s.wheel_up_down, true, MOUSE_WHEEL_UP),
+        (&mut s.wheel_down_down, false, MOUSE_WHEEL_DOWN),
+    ] {
+        if *is_down {
+            send(param, EVENT_RELEASED, 0.0);
+            *is_down = false;
+        } else if ours && input_state::take_notch(up) {
+            send(param, EVENT_PRESSED, 1.0);
+            *is_down = true;
+        }
+    }
+    if !ours {
+        input_state::clear_notches();
+    }
+    if ours {
+        let [x, y] = mouse.position;
+        if !sent.have_xy || x != sent.x {
+            send(CURSOR_X, EVENT_VALUE, x);
+        }
+        if !sent.have_xy || y != sent.y {
+            send(CURSOR_Y, EVENT_VALUE, y);
+        }
+        sent.x = x;
+        sent.y = y;
+        sent.have_xy = true;
+    }
+    drop(sent);
+    summary(device, mouse);
+}
+
+fn summary(device: u8, mouse: MouseNow) {
+    let now = now_us();
+    let next = NEXT_SUMMARY_US.load(Ordering::Relaxed);
+    if next == 0 {
+        let _ = NEXT_SUMMARY_US.compare_exchange(
+            0,
+            now + SUMMARY_EVERY_US,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        return;
+    }
+    if now < next
+        || NEXT_SUMMARY_US
+            .compare_exchange(
+                next,
+                now + SUMMARY_EVERY_US,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_err()
+    {
+        return;
+    }
+    let events = EVENTS_SENT.swap(0, Ordering::Relaxed);
+    let presses = PRESSES_SENT.swap(0, Ordering::Relaxed);
+    let ours = UPDATES_OURS.swap(0, Ordering::Relaxed);
+    let kept = UPDATES_KEPT.swap(0, Ordering::Relaxed);
+    tracing::info!(
+        frame = larp_gpu::frame::current(),
+        events,
+        presses,
+        updates_ours = ours,
+        updates_kept = kept,
+        kept_why = ?mouse.why_not,
+        device,
+        x = mouse.position[0],
+        y = mouse.position[1],
+        cursor_context = crate::contextprobe::cursor_context_active(),
+        cursor_context_from = crate::contextprobe::cursor_context_source(),
+        injections = INJECTIONS.load(Ordering::Relaxed),
+        "menu mappings: mouse events queued to the input mapper in the last ~5 s"
+    );
+}
+
 
 // ---------------------------------------------------------------------------
 // Install.
@@ -803,16 +1351,17 @@ fn bytes_match(base: usize, rva: usize, expected: &[u8]) -> bool {
     unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) == expected }
 }
 
-/// Places the two detours when `LARP_NATIVE_KEYMAP=1` and every function and
+/// Places the two detours when `LARP_MENU_MAPPINGS=1` and every function and
 /// reference used is build 1.0.2.1's.
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    if !*KEYS_ON {
+    if !*MAPPINGS_ON && !*KEYS_ON {
         return;
     }
-    let checks: [(&str, usize, &[u8]); 8] = [
+    let size = image_size(base);
+    let checks: [(&str, usize, &[u8]); 12] = [
         ("1c82440 (compile sources)", COMPILE, &COMPILE_CODE),
         (
             "1c82602 (its call of 41c8330)",
@@ -831,7 +1380,14 @@ pub unsafe fn install(base: usize) {
             &BUILD_SOURCE_CODE,
         ),
         ("5895ff0 (notify)", NOTIFY, &NOTIFY_CODE),
-
+        ("41c94d0 (mapper listener)", QUEUE_EVENT, &QUEUE_EVENT_CODE),
+        (
+            "5f04d60 (listener setter)",
+            LISTENER_SETTER,
+            &LISTENER_SETTER_CODE,
+        ),
+        ("41c949a (mapper object ref)", MAPPER_REF, &MAPPER_REF_CODE),
+        ("41c9343 (slot 0 device ref)", SLOT0_REF, &SLOT0_REF_CODE),
         (
             "41cb9e0 (apply event queue)",
             PROCESS_EVENTS,
@@ -852,19 +1408,36 @@ pub unsafe fn install(base: usize) {
         tracing::warn!(
             at = format_args!("{:#x}", PREFERRED + rva),
             function = what,
-            "menu mappings: not build 1.0.2.1's code: no key mappings (LARP_NATIVE_KEYMAP ignored)"
+            "menu mappings: not build 1.0.2.1's code: no mappings, no mouse events (LARP_MENU_MAPPINGS ignored)"
         );
+        return;
+    }
+    if [
+        MAPPER + 0x26d8,
+        SLOT0_DEVICE + 1,
+        DEVICES + 32 * 8,
+        KBM_DEVICE + 8,
+    ]
+    .iter()
+    .any(|&end| end > size)
+    {
+        tracing::warn!("menu mappings: the image is too small for build 1.0.2.1: no hooks");
         return;
     }
     BASE.store(base, Ordering::Release);
     LazyLock::force(&DATA);
-    // The table and the user's file, read now (logged once).
-    let n = crate::keymap::bindings().len();
-    tracing::info!(
-        bindings = n,
-        legacy_pad_keys = crate::keymap::legacy_pad_keys(),
-        "keymap: LARP_NATIVE_KEYMAP=1: the keys go in as KEY_* mappings by action after each compile of the control data"
-    );
+    if *MAPPINGS_ON {
+        input_state::track_mouse();
+    }
+    if *KEYS_ON {
+        // The table and the user's file, read now (logged once).
+        let n = crate::keymap::bindings().len();
+        tracing::info!(
+            bindings = n,
+            legacy_pad_keys = crate::keymap::legacy_pad_keys(),
+            "keymap: LARP_NATIVE_KEYMAP=1: the keys go in as KEY_* mappings by action after each compile of the control data"
+        );
+    }
 
     // SAFETY: the caller's promise; the prologue is whole instructions
     // without branches or RIP-relative operands, at the function's entry.
@@ -879,7 +1452,11 @@ pub unsafe fn install(base: usize) {
     } {
         Ok(()) => tracing::info!(
             at = format_args!("{:#x}", PREFERRED + COMPILE),
-            "menu mappings: hook placed on the control data compile (the KEY_* mappings go in after each compile)"
+            mappings = active_mappings().len(),
+            sources = used_sources().len(),
+            menu = *MAPPINGS_ON,
+            keys = *KEYS_ON,
+            "menu mappings: hook placed on the control data compile (INPUT_CURSOR_* and/or KEY_* mappings go in after each compile)"
         ),
         Err(e) => {
             tracing::warn!(error = %e, "menu mappings: compile hook not placed: no mappings");
@@ -896,12 +1473,16 @@ pub unsafe fn install(base: usize) {
             &ORIGINAL_PROCESS,
         )
     } {
-        Ok(()) => tracing::info!(
-            at = format_args!("{:#x}", PREFERRED + PROCESS_EVENTS),
-            "menu mappings: hook placed on the mapper's event queue (the title's list of active contexts is read there)"
-        ),
+        Ok(()) => {
+            EVENTS_LIVE.store(true, Ordering::Release);
+            note_live();
+            tracing::info!(
+                at = format_args!("{:#x}", PREFERRED + PROCESS_EVENTS),
+                "menu mappings: hook placed on the mapper's event queue (mouse events queued as a device would; the keyboard+mouse device is never attached to the mapper)"
+            );
+        }
         Err(e) => {
-            tracing::warn!(error = %e, "menu mappings: event hook not placed: the contexts on are read from the slots' tops only")
+            tracing::warn!(error = %e, "menu mappings: event hook not placed: mappings without mouse events")
         }
     }
 }

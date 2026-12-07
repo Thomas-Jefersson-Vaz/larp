@@ -67,10 +67,12 @@
 //! 2. A detour on the device's update `0x5457890`: counts the calls; with
 //!    `LARP_NATIVE_KBM_MOUSE=1` it does the update itself: the same key loop
 //!    (`0x43a1890` per changed key), then the real mouse through the title's
-//!    senders: `CURSOR_X/Y` (share of the client area), `MOUSE_X/Y` (raw
-//!    counts times `1 / width`, `1 / height`: units [I]),
-//!    `MOUSE_LEFT..EXTRABTN2` and the wheel as presses. Without it the
-//!    device sends no mouse at all (its constants do not change).
+//!    senders: `CURSOR_X/Y` (share of the client area, the units
+//!    `crate::menumappings` sends), `MOUSE_X/Y` (raw counts times `1 /
+//!    width`, `1 / height`: units [I]), `MOUSE_LEFT..EXTRABTN2` and the wheel
+//!    as presses. `crate::menumappings` then sends no mouse events of its own
+//!    (no duplicate). Without it the device sends no mouse at all (its
+//!    constants do not change), so the menu mappings' mouse stays.
 //!
 //! Hook patterns as `crate::menumappings` (the code bytes of build 1.0.2.1
 //! are compared before anything is written or called; another build gets no
@@ -464,8 +466,12 @@ type ListenerFn = unsafe extern "C" fn(usize, *const Event);
 
 /// In place of `TICK`: ours, then the title's update.
 unsafe extern "C" fn tick_hook() {
-    // The slots' tops before the update (the contexts on now): first.
-    crate::contextprobe::tick();
+    // The slots' tops before the update (menus): first, so the mouse's
+    // capture follows this frame's (the window's thread is asked to let the
+    // mouse go / take it back in this same frame).
+    if crate::contextprobe::tick() {
+        crate::menucursor::watch_state();
+    }
     if *NATIVE_ON {
         native_tick();
     }
@@ -862,17 +868,32 @@ static UNBOUND_SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static UNBOUND_LINES: AtomicU64 = AtomicU64::new(0);
 const UNBOUND_LINES_MAX: u64 = 12;
 
+/// `LARP_ESC_ROUTE`: `data` (default; rule R2, `crate::contextprobe::esc_route_now`)
+/// or `cursor` (the old rule: Esc is a "back" only in the cursor contexts).
+static ESC_BY_CURSOR: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("LARP_ESC_ROUTE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("cursor")));
+
 /// Where Esc goes now (`KEY_ESCAPE` = a screen's "back", `KEY_ESC_GAME` =
 /// the pause) and why. Rule R2 from the title's data and the contexts on
-/// (`crate::contextprobe`); while those are not read (no mapper hook), the
-/// pause.
+/// (`crate::contextprobe`); while those are not read (no mapper hook) or
+/// with `LARP_ESC_ROUTE=cursor`, the cursor contexts.
 pub(crate) fn esc_route() -> (u32, String) {
     use crate::keymap::{KEY_ESCAPE, KEY_ESC_GAME};
-    if let Some(route) = crate::contextprobe::esc_route_now() {
+    if !*ESC_BY_CURSOR
+        && let Some(route) = crate::contextprobe::esc_route_now()
+    {
         let param = if route.is_some() { KEY_ESCAPE } else { KEY_ESC_GAME };
         return (param, format!("rule R2 (data): {}", crate::contextprobe::esc_route_text(Some(route))));
     }
-    (KEY_ESC_GAME, "the title's contexts are not read yet: the pause".to_owned())
+    let menu = crate::contextprobe::cursor_context_active();
+    (
+        if menu { KEY_ESCAPE } else { KEY_ESC_GAME },
+        format!(
+            "cursor contexts ({}): {}",
+            crate::contextprobe::cursor_context_source(),
+            if menu { "a menu with the cursor is on" } else { "no menu with the cursor" }
+        ),
+    )
 }
 
 /// The contexts on now for the routes by context (rule R1 of

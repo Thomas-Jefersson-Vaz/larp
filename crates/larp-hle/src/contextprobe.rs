@@ -17,15 +17,18 @@
 //!   (`0x250a2665`, or `0xa1d3a97d`/`0xf3fce851`), `edx` 1, `r9d` 0. Nobody
 //!   reads `rax` after it.
 //!
-//! With `LARP_NATIVE_KEYMAP=1` (`crate::keymap`) the detour on `0x19cfa60`
-//! goes in: the contexts asked for, the slots' tops at the mapper's tick
-//! ([`tick`]) and the title's list of active contexts
-//! ([`poll_active_contexts`]) give the contexts on now (rule R1) and where
-//! Esc goes (rule R2).
+//! With `LARP_MENU_MAPPINGS=1` (`crate::menumappings`) the detour on
+//! `0x19cfa60` goes in and keeps the result of each
+//! request of a context that allows the cursor actions ([`CURSOR_CONTEXTS`]);
+//! the mapper's update ([`poll_active_contexts`]) looks for it in the
+//! title's list of active contexts, so [`cursor_context_active`] says
+//! whether such a screen (pause menu, start screens) is on now: the mouse is
+//! let go by itself there and a left click is the menu's. Its lines are
+//! `menu context: ...` (always logged, a few per menu).
 //!
-//! Hook pattern as `crate::menumappings` (the code bytes of build 1.0.2.1 are
+//! Hook pattern as `crate::menucursor` (the code bytes of build 1.0.2.1 are
 //! compared before anything is written; another build gets no hook and a log
-//! line), ported from Darner (GPL-3.0, TrustNo1,
+//! line), whose mouse handling is ported from Darner (GPL-3.0, TrustNo1,
 //! git.gtahub.st/trustno1/Darner, release v2026.12.04.01); this module is
 //! under the same licence.
 
@@ -205,8 +208,81 @@ const _: () = assert!(joaat("InteractionLockOn") == 0xbf02_50a2);
 const _: () = assert!(joaat("NoPlayerControl") == 0x250a_2665);
 
 
+/// The contexts whose actions include `INPUT_CURSOR_X`/`INPUT_CURSOR_ACCEPT`
+/// (the title's control data): `FrontendMenu`, `map`, `GameMenuMouse`,
+/// the online feed screen's options and filter, `PhotoFeed`,
+/// `PhotoFeedFullscreen`, `PhotoFeedOptions`, `ATM` and five without a name.
+/// Only "the title reads the mouse pointer here" (the test checks it against
+/// the data, `crate::inputrules::reads_cursor`). Esc no longer follows it
+/// (rule R2, [`esc_route_now`]) and the menus without the cursor actions are
+/// told apart ([`LIST_MENUS_FIXED`], or the data with `LARP_MENU_CURSOR_DATA=1`).
+const CURSOR_CONTEXTS: [u32; 14] = [
+    joaat("FrontendMenu"),
+    joaat("map"),
+    joaat("GameMenuMouse"),
+    0x4f59_79c8, // the online feed screen's options
+    0xc09d_15be, // its filter
+    joaat("PhotoFeed"),
+    joaat("PhotoFeedFullscreen"),
+    joaat("PhotoFeedOptions"),
+    joaat("ATM"),
+    0x5f85_c2da,
+    0x0c80_cac7,
+    0xd60d_9673,
+    0x6603_ad5f,
+    0x7685_4af7,
+];
+/// The named list menus without cursor actions where the mouse is let go
+/// while `LARP_MENU_CURSOR_DATA` is off (the gun shop asked
+/// for `ShopCatalogue`, no cursor came): the contexts of the title's control data
+/// with `INPUT_GAME_MENU_UP`, `_DOWN`, `_ACCEPT` and `_CANCEL` and a menu
+/// name: `ShopCatalogue` (the shop's UI is fwui, `MV_ShopMenu` /
+/// `SCRN_ShopsIndex`, lists `shops_list_view`/`shops_grid_view` with
+/// `uiScreenNavigationBehavior`), `Wardrobe`, `GameMenu`, `LobbyMenu`,
+/// the online feed screen. Left out: `InspectItem` (its `INPUT_INSPECT_LR/UD` turn
+/// the item), `GenericViewable`, `DocumentMenus`, `ShopBrowsing` (no list
+/// accept) and the unnamed ones (`AnimalControlSet` has the same actions).
+/// With `LARP_MENU_CURSOR_DATA=1` the rule of the data replaces this list
+/// (`crate::inputrules::menu_cursor_data`, rule R3).
+const LIST_MENUS_FIXED: [u32; 5] = [
+    joaat("ShopCatalogue"),
+    joaat("Wardrobe"),
+    joaat("GameMenu"),
+    joaat("LobbyMenu"),
+    0x5da5_a7eb, // the online feed screen
+];
+static MENU_CURSOR_DATA: LazyLock<bool> =
+    LazyLock::new(|| larp_core::switch::on("LARP_MENU_CURSOR_DATA"));
+
+/// A screen where the mouse is let go (and a left click is the menu's): the
+/// title reads the cursor there, or (rule R3) a menu by the data with
+/// `LARP_MENU_CURSOR_DATA=1`, else one of [`LIST_MENUS_FIXED`].
+pub(crate) fn is_menu_context(hash: u32) -> bool {
+    CURSOR_CONTEXTS.contains(&hash)
+        || if *MENU_CURSOR_DATA {
+            crate::inputrules::menu_cursor_data(hash).is_some()
+        } else {
+            LIST_MENUS_FIXED.contains(&hash)
+        }
+}
+
+const _: () = assert!(joaat("FrontendMenu") == 0x4418_df2d);
+const _: () = assert!(joaat("ShopCatalogue") == 0x7685_ccab);
+/// A cursor context asked for this recently counts as on screen.
+const CURSOR_CONTEXT_FRESH_US: u64 = 1_000_000;
+/// When the title last asked for a cursor context (0: never).
+static LAST_CURSOR_CONTEXT_US: AtomicU64 = AtomicU64::new(0);
+static LOGGED_CURSOR_CONTEXT: AtomicBool = AtomicBool::new(false);
+
+/// The title asked for a context with the cursor actions in the last second
+/// (only known while the `0x19cfa60` detour is in).
+pub(crate) fn cursor_context_fresh() -> bool {
+    let last = LAST_CURSOR_CONTEXT_US.load(Ordering::Relaxed);
+    last != 0 && now_us().saturating_sub(last) <= CURSOR_CONTEXT_FRESH_US
+}
+
 // ---------------------------------------------------------------------------
-// Whether a request is still on: the title's list of active contexts.
+// Whether a cursor context is still on: the title's list of active contexts.
 // ---------------------------------------------------------------------------
 //
 // Read from the 1.0.2.1 binary for this part:
@@ -242,6 +318,8 @@ const CONTEXT_LIST_SIZE: usize = 0x60;
 /// Slots made so far, and the user byte of the results.
 const CONTEXT_SLOTS: usize = 0x0ab7_8814;
 const CONTEXT_USER: usize = 0x0ab7_a315;
+/// The most requests of cursor contexts followed at once.
+const TRACKED_MAX: usize = 8;
 /// `0x41cb0b0..0x41cb13e` and `0x41cb140..0x41cb17d` (compared, never called).
 const STILL_ON: usize = 0x041c_b0b0;
 const STILL_ON_CODE: [u8; 0x8e] = [
@@ -263,8 +341,67 @@ const STILL_ON_SEARCH_CODE: [u8; 0x3d] = [
     0x75, 0xe4, 0x31, 0xc0, 0xc3, 0x83, 0x7a, 0x0c, 0x02, 0x0f, 0x94, 0xc0, 0xc3,
 ];
 
+/// A cursor context request the title made: the context and its result.
+#[derive(Clone, Copy, Debug)]
+struct Tracked {
+    hash: u32,
+    result: u32,
+    since_frame: u64,
+    /// Seen in the title's list at least once.
+    seen: bool,
+}
+
+static TRACKED: Mutex<Vec<Tracked>> = Mutex::new(Vec::new());
+/// The list was read and held a request of ours (or held none any more):
+/// [`cursor_context_active`] answers from it, not from the time of the request.
+static LIST_READ: AtomicBool = AtomicBool::new(false);
+/// A cursor context is in the title's list now.
+static CONTEXT_ON: AtomicBool = AtomicBool::new(false);
+
 /// The list could not be read as expected (another layout): the fallback stays.
 static LIST_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// The title has a context with the cursor actions on now (a menu, the
+/// start screens): from the title's list of active contexts once it has
+/// been read ([`poll_active_contexts`]) or a menu context on top of a slot at
+/// the mapper's tick ([`tick`]), else "asked for in the last second"
+/// ([`cursor_context_fresh`]).
+pub(crate) fn cursor_context_active() -> bool {
+    match cursor_context_listed() {
+        Some(on) => on,
+        None => cursor_context_fresh(),
+    }
+}
+
+/// A menu context is on (`Some`): in the title's list of active contexts,
+/// or (rules (a) and (b) of the shops) on top
+/// of one of the title's slots at the mapper's tick, before its update takes
+/// the requests of one frame out (the gun shop and the Pay 'n' Spray ask for
+/// their context every frame: in the list it is never seen). `None`: neither
+/// is read (no mapper hook, or another layout). What lets the mouse go by
+/// itself (`crate::menucursor::free_reason`): the time of a request alone
+/// does not say when the screen closes.
+pub(crate) fn cursor_context_listed() -> Option<bool> {
+    let list = (LIST_READ.load(Ordering::Relaxed) && !LIST_REFUSED.load(Ordering::Relaxed))
+        .then(|| CONTEXT_ON.load(Ordering::Relaxed));
+    let tick = TICK_READ.load(Ordering::Relaxed).then(|| TICK_MENU.load(Ordering::Relaxed) != 0);
+    match (list, tick) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(false) || b.unwrap_or(false)),
+    }
+}
+
+/// Why a menu context is on now, for `crate::menucursor::free_reason` (the
+/// mouse's "let go" line): the tick's top first (the earlier reader).
+pub(crate) fn menu_context_reason() -> Option<&'static str> {
+    match TICK_MENU.load(Ordering::Relaxed) & 0xff {
+        TOP_SCRIPT_MENU => return Some("menu (a script menu context on top of a slot at the mapper's tick)"),
+        TOP_UI_MENU => return Some("menu (a UI menu context on top of a slot at the mapper's tick)"),
+        _ => {}
+    }
+    (LIST_READ.load(Ordering::Relaxed) && !LIST_REFUSED.load(Ordering::Relaxed) && CONTEXT_ON.load(Ordering::Relaxed))
+        .then_some("menu (cursor context in the title's list)")
+}
 
 // ---------------------------------------------------------------------------
 // The slots' tops at the mapper's tick (`crate::nativekbm::tick_hook`, before
@@ -275,6 +412,13 @@ static LIST_REFUSED: AtomicBool = AtomicBool::new(false);
 // `slot27=ShopCatalogue` at the tick, 4,667 "no longer in the list").
 // ---------------------------------------------------------------------------
 
+/// Kinds of a menu top (low byte of [`TICK_MENU`]).
+const TOP_SCRIPT_MENU: u64 = 1;
+const TOP_UI_MENU: u64 = 2;
+/// The tick read the tops at least once.
+static TICK_READ: AtomicBool = AtomicBool::new(false);
+/// The first menu top: `hash << 32 | slot << 8 | kind` (0: none).
+static TICK_MENU: AtomicU64 = AtomicU64::new(0);
 /// Every slot's top context at the last tick, lowest slot first.
 static TICK_TOPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
@@ -298,18 +442,35 @@ pub(crate) fn contexts_now(within_us: u64) -> Vec<u32> {
     out
 }
 
+/// Rule (a): a script menu context ([`is_menu_context`]); rule (b): the
+/// `ActionContext` of a UI menu input context (`crate::inputrules::ui_menu_context`).
+fn menu_top_kind(hash: u32) -> u64 {
+    if is_menu_context(hash) {
+        TOP_SCRIPT_MENU
+    } else if crate::inputrules::ui_menu_context(hash) {
+        TOP_UI_MENU
+    } else {
+        0
+    }
+}
+
+
 /// The mapper's tick (`crate::nativekbm`, before the title's update): reads
-/// every slot's top context (`0x41cb7a0`, the mapper's lock held).
-pub(crate) fn tick() {
+/// every slot's top context (`0x41cb7a0`, the mapper's lock held), keeps the
+/// first menu context and logs its changes with the frame. `true`: the tops were read (the tick then asks the window's
+/// thread to let the mouse go / take it back in this same frame,
+/// `crate::menucursor::watch_state`).
+pub(crate) fn tick() -> bool {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 || !TOP_OK.load(Ordering::Relaxed) {
-        return;
+        return false;
     }
-    let _ = crate::input_state::with_mapper_lock(|| {
+    let Some(menu) = crate::input_state::with_mapper_lock(|| {
         let slots = read_u32(CONTEXT_SLOTS).min(MOST_SLOTS);
         let user = u32::from(read_u8(CONTEXT_USER));
         // SAFETY: the title's function (bytes compared at install), its lock held.
         let top = unsafe { std::mem::transmute::<usize, ContextTopFn>(base + CONTEXT_TOP) };
+        let mut menu = 0u64;
         let mut tops = Vec::new();
         for slot in 0..slots {
             let mut out = 0u32;
@@ -319,9 +480,52 @@ pub(crate) fn tick() {
                 continue;
             }
             tops.push(out);
+            if menu == 0 {
+                let kind = menu_top_kind(out);
+                if kind != 0 {
+                    menu = (u64::from(out) << 32) | (u64::from(slot) << 8) | kind;
+                }
+            }
         }
         *TICK_TOPS.lock().unwrap_or_else(|e| e.into_inner()) = tops;
-    });
+        menu
+    }) else {
+        return false;
+    };
+    TICK_READ.store(true, Ordering::Relaxed);
+    let frame = larp_gpu::frame::current();
+    let was = TICK_MENU.swap(menu, Ordering::Relaxed);
+    if (was == 0) != (menu == 0) || (was >> 32) != (menu >> 32) {
+        let (hash, slot, kind) = if menu != 0 { (menu >> 32, (menu >> 8) & 0xff, menu & 0xff) } else { (was >> 32, (was >> 8) & 0xff, was & 0xff) };
+        tracing::info!(
+            on = menu != 0,
+            context = %label(hash as u32),
+            slot,
+            rule = if kind == TOP_SCRIPT_MENU { "(a) script menu context (CURSOR_CONTEXTS / LIST_MENUS_FIXED)" } else { "(b) UI menu context (keymap_ui_menu_contexts.tsv)" },
+            listed = CONTEXT_ON.load(Ordering::Relaxed),
+            frame,
+            "menu context: {} on top of a slot at the mapper's tick (0x41cb7a0 before the update): the mouse is {} in this frame",
+            if menu != 0 { "a menu context is" } else { "no menu context is" },
+            if menu != 0 { "let go" } else { "taken back after the 300 ms wait" }
+        );
+    }
+    true
+}
+
+/// Where the cursor context state comes from, for the logs.
+pub(crate) fn cursor_context_source() -> &'static str {
+    let tick = TICK_READ.load(Ordering::Relaxed);
+    if LIST_REFUSED.load(Ordering::Relaxed) {
+        if tick {
+            "the slots' tops at the mapper's tick (the title's list was not as expected)"
+        } else {
+            "request time (the title's list was not as expected)"
+        }
+    } else if LIST_READ.load(Ordering::Relaxed) || tick {
+        "the slots' tops at the mapper's tick and the title's list of active contexts"
+    } else {
+        "request time (no request followed yet)"
+    }
 }
 
 fn read_u8(rva: usize) -> u8 {
@@ -387,12 +591,88 @@ unsafe fn in_title_list(result: u32) -> Result<Option<u32>, String> {
     Ok(None)
 }
 
-/// Reads the title's list of active contexts (rule R1). On the mapper's
-/// thread inside its update (`crate::menumappings`), which holds the
-/// mapper's lock.
+/// Reads the title's list for the cursor context requests followed; logs
+/// when one is seen on and when it is gone. On the mapper's thread inside
+/// its update (`crate::menumappings`), which holds the mapper's lock.
 pub(crate) fn poll_active_contexts() {
+    poll_cursor_list();
     // SAFETY: our caller's promise (the mapper's update, its lock held).
     unsafe { poll_active() };
+}
+
+/// The cursor contexts' requests in the title's list (the part of
+/// [`poll_active_contexts`] that came first).
+fn poll_cursor_list() {
+    if BASE.load(Ordering::Acquire) == 0 || LIST_REFUSED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut tracked = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut on = false;
+    let mut i = 0;
+    while i < tracked.len() {
+        let t = tracked[i];
+        // SAFETY: our caller's promise (the mapper's update, its lock held).
+        match unsafe { in_title_list(t.result) } {
+            Ok(Some(mode)) => {
+                on = true;
+                if !t.seen {
+                    tracked[i].seen = true;
+                    tracing::info!(
+                        context = %label(t.hash),
+                        result = format_args!("{:#010x}", t.result),
+                        slot = (t.result >> 8) & 0xff,
+                        mode,
+                        frame = larp_gpu::frame::current(),
+                        asked_at_frame = t.since_frame,
+                        "menu context: a cursor context is in the title's list of active contexts"
+                    );
+                }
+                i += 1;
+            }
+            Ok(None) => {
+                tracing::info!(
+                    context = %label(t.hash),
+                    result = format_args!("{:#010x}", t.result),
+                    seen_before = t.seen,
+                    frame = larp_gpu::frame::current(),
+                    asked_at_frame = t.since_frame,
+                    "menu context: the cursor context is no longer in the title's list"
+                );
+                tracked.remove(i);
+            }
+            // `crate::memcheck` did not vouch for the entries this time: the
+            // request keeps the state it had (not a layout of another build).
+            Err(why) if why.ends_with(UNREADABLE) => {
+                if t.seen {
+                    on = true;
+                }
+                i += 1;
+            }
+            Err(why) => {
+                if !LIST_REFUSED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        context = %label(t.hash),
+                        result = format_args!("{:#010x}", t.result),
+                        why = %why,
+                        "menu context: the title's list of active contexts is not as build 1.0.2.1's: \
+                         menus are told by the time of the request (1 s)"
+                    );
+                }
+                return;
+            }
+        }
+    }
+    drop(tracked);
+    LIST_READ.store(true, Ordering::Relaxed);
+    let was = CONTEXT_ON.swap(on, Ordering::Relaxed);
+    if was != on {
+        tracing::info!(
+            on,
+            frame = larp_gpu::frame::current(),
+            "menu context: the title {} a context with the cursor actions",
+            if on { "has" } else { "no longer has" }
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -520,7 +800,7 @@ pub(crate) fn active_contexts() -> Option<Vec<u32>> {
     state.on.as_ref().map(|on| on.iter().map(|o| o.hash).collect())
 }
 
-/// Rule R2 now: `None` = not known (the pause),
+/// Rule R2 now: `None` = not known (fall back to the cursor contexts),
 /// `Some(None)` = Esc is the pause, `Some(Some(_))` = Esc is this "back".
 pub(crate) fn esc_route_now() -> Option<Option<crate::inputrules::EscCancel>> {
     match ESC_NOW.load(Ordering::Relaxed) {
@@ -536,7 +816,7 @@ pub(crate) fn esc_route_now() -> Option<Option<crate::inputrules::EscCancel>> {
 /// `"Esc = back: INPUT_GAME_MENU_CANCEL of ShopCatalogue(0x7685ccab)"`.
 pub(crate) fn esc_route_text(route: Option<Option<crate::inputrules::EscCancel>>) -> String {
     match route {
-        None => "not known (the pause)".to_owned(),
+        None => "not known (the cursor contexts decide)".to_owned(),
         Some(None) => "the pause (no context on has an Esc 'back' of its own)".to_owned(),
         Some(Some(r)) => format!(
             "back: {} of {}",
@@ -655,6 +935,44 @@ unsafe fn poll_active() {
     state.on = Some(on);
 }
 
+/// Keeps a cursor context request's result for [`poll_active_contexts`].
+fn track_request(hash: u32, out: *const u8) {
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: the callers' 4-byte result slot, which the title just wrote.
+    let result = unsafe { out.cast::<u32>().read_unaligned() };
+    if result == 0 {
+        return;
+    }
+    let mut tracked = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
+    if tracked.iter().any(|t| t.result == result) {
+        return;
+    }
+    if tracked.len() >= TRACKED_MAX {
+        tracked.remove(0);
+    }
+    tracked.push(Tracked {
+        hash,
+        result,
+        since_frame: larp_gpu::frame::current(),
+        seen: false,
+    });
+}
+
+fn note_cursor_context(hash: u32) {
+    if is_menu_context(hash) {
+        LAST_CURSOR_CONTEXT_US.store(now_us().max(1), Ordering::Relaxed);
+        if !LOGGED_CURSOR_CONTEXT.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                context = %label(hash),
+                frame = larp_gpu::frame::current(),
+                "context probe: first request of a context with the cursor actions (19cfa60)"
+            );
+        }
+    }
+}
+
 /// Hash -> name (`None`: in the contexts file without a resolved name).
 static CONTEXTS: LazyLock<HashMap<u32, Option<&'static str>>> = LazyLock::new(|| {
     let mut map: HashMap<u32, Option<&'static str>> =
@@ -720,8 +1038,8 @@ fn label(hash: u32) -> String {
 
 type RequestFn = unsafe extern "C" fn(*mut u8, u32, u32, u32, *const u8) -> u64;
 
-/// In place of `REQUEST`: the title's function, then the contexts on note
-/// the request.
+/// In place of `REQUEST`: the title's function, then the cursor contexts
+/// and the contexts on note the request.
 unsafe extern "C" fn probe_request(
     out: *mut u8,
     arg2: u32,
@@ -734,6 +1052,10 @@ unsafe extern "C" fn probe_request(
     // the arguments are the title's own.
     let ret =
         unsafe { std::mem::transmute::<usize, RequestFn>(original)(out, arg2, hash, arg4, arg5) };
+    note_cursor_context(hash);
+    if is_menu_context(hash) {
+        track_request(hash, out);
+    }
     note_any_request(hash, out);
     ret
 }
@@ -742,15 +1064,16 @@ unsafe extern "C" fn probe_request(
 // Install.
 // ---------------------------------------------------------------------------
 
-/// Places the request detour when the key table is asked for and the code
-/// is build 1.0.2.1's.
+/// Places the request detour when the menu mappings' hooks are asked for and
+/// the code is build 1.0.2.1's.
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet. Each
 /// function's bytes are compared with build 1.0.2.1's first, so another
 /// build gets no hook.
 pub unsafe fn install(base: usize) {
-    if !crate::input_gates::gates().keymap {
+    let track = crate::input_gates::gates().menumappings_hooks();
+    if !track {
         return;
     }
     // The title's own "is this request still on" (`0x41cb0b0`, `0x41cb140`)
@@ -764,7 +1087,7 @@ pub unsafe fn install(base: usize) {
         LIST_REFUSED.store(true, Ordering::Relaxed);
         tracing::warn!(
             at = format_args!("{:#x}", PREFERRED + STILL_ON),
-            "input contexts: the title's list of active contexts is not build 1.0.2.1's: the contexts on come from the slots' tops and the requests"
+            "menu context: the title's list of active contexts is not build 1.0.2.1's: menus are told by the time of the request (1 s)"
         );
     }
     if (CONTEXT_SLOTS + 4) <= image_size(base) && bytes_match(base, CONTEXT_TOP, &CONTEXT_TOP_CODE) {
@@ -804,9 +1127,39 @@ pub unsafe fn install(base: usize) {
                 function = what,
                 contexts = CONTEXTS.len(),
                 named = CONTEXT_NAMES.len(),
+
+                cursor_contexts = track,
                 "context probe: hook placed (the title's value is returned unchanged)"
             ),
             Err(e) => tracing::warn!(function = what, error = %e, "context probe: hook not placed"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cursor list is the data's: the contexts that read the cursor.
+    #[test]
+    fn cursor_contexts_are_the_datas() {
+        for h in CURSOR_CONTEXTS {
+            assert!(crate::inputrules::reads_cursor(h), "{h:#010x}");
+        }
+        let n = CONTEXT_HASHES
+            .iter()
+            .copied()
+            .chain(CONTEXT_NAMES.iter().map(|n| joaat(n)))
+            .filter(|&h| crate::inputrules::reads_cursor(h))
+            .count();
+        assert_eq!(n, CURSOR_CONTEXTS.len());
+    }
+
+    /// The fixed list menus are menus by the data too (rule R3).
+    #[test]
+    fn fixed_list_menus_are_menus_by_the_data() {
+        for h in LIST_MENUS_FIXED {
+            assert!(crate::inputrules::menu_cursor_data(h).is_some(), "{h:#010x}");
         }
     }
 }

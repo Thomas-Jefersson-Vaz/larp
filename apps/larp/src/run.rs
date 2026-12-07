@@ -257,15 +257,17 @@ pub fn run(
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
-
+    // The mapper's mouse/cursor sources (`LARP_CURSOR_PROBE`, `LARP_MENU_CURSOR`;
+    // both off by default; build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::menucursor::install(image.base()) };
     // The input-context probe (`LARP_CONTEXT_PROBE=1`, log only; off by
     // default; build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::contextprobe::install(image.base()) };
 
-    // The key table's mappings in the title's control data
-    // (`LARP_NATIVE_KEYMAP=1`; off by default; build 1.0.2.1 only), before
-    // the title runs.
+    // The menu cursor actions' mouse mappings and events (`LARP_MENU_MAPPINGS=1`;
+    // off by default; build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::menumappings::install(image.base()) };
     // The engine's keyboard+mouse device attached to the input mapper

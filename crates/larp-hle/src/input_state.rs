@@ -2,7 +2,7 @@
 //! and reads the others' here, so no module reads another's internals.
 //!
 //! The modules then depend on each other one way only (`crate::keymap` <
-//! `crate::contextprobe` < `crate::menumappings`), and
+//! `crate::contextprobe` < `crate::menucursor` < `crate::menumappings`), and
 //! the actions that would close a loop are called by the mapper's tick
 //! (`crate::nativekbm`), in the order the title's update needs them.
 //!
@@ -10,6 +10,7 @@
 //!   ours, the tick placed, the mapper's lock.
 //! - The window's mouse (written on the window's thread by [`note_message`]):
 //!   the cursor over the client area, the buttons, the wheel, the focus.
+//! - The menus: the cursor mappings are live (`crate::menumappings`).
 //!
 //! Nothing here reads the title's memory or calls the title.
 
@@ -44,7 +45,7 @@ pub(crate) fn set_keyboard_attached(on: bool) {
 }
 
 /// The device delivers the mouse to the mapper itself
-/// (`LARP_NATIVE_KBM_MOUSE`, attached).
+/// (`LARP_NATIVE_KBM_MOUSE`, attached): `crate::menumappings` sends none.
 pub(crate) fn delivers_mouse() -> bool {
     UPDATE_OURS.load(Ordering::Relaxed) && ATTACHED.load(Ordering::Relaxed)
 }
@@ -115,6 +116,8 @@ const WHEEL_NOTCH: i32 = 120;
 
 /// The window's mouse is kept here (a module asked [`track_mouse`]).
 static TRACKING: AtomicBool = AtomicBool::new(false);
+/// The title's window (its messages come through [`note_message`]), 0 before.
+static TITLE_WINDOW: AtomicUsize = AtomicUsize::new(0);
 /// The Windows cursor over the client area, as a share of it.
 static CURSOR_NX: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static CURSOR_NY: AtomicU32 = AtomicU32::new(0x3f00_0000);
@@ -138,6 +141,32 @@ pub(crate) fn track_mouse() {
     TRACKING.store(true, Ordering::Release);
 }
 
+/// The window's mouse is kept here: one of the native input switches is on.
+/// Off, `gameinput::mouse` does exactly what it did before these modules.
+pub(crate) fn tracking() -> bool {
+    TRACKING.load(Ordering::Relaxed)
+}
+
+/// The title's window, once a message came (0 before).
+pub(crate) fn title_window() -> usize {
+    TITLE_WINDOW.load(Ordering::Relaxed)
+}
+
+/// The window has the focus (as its messages said last).
+pub(crate) fn focused() -> bool {
+    FOCUSED.load(Ordering::Relaxed)
+}
+
+/// The buttons down now.
+pub(crate) fn buttons_down() -> u8 {
+    BUTTONS_DOWN.load(Ordering::Relaxed)
+}
+
+/// Takes the buttons that went down since the last call (a frame's look).
+pub(crate) fn take_pressed() -> u8 {
+    BUTTONS_PRESSED.swap(0, Ordering::Relaxed)
+}
+
 /// Takes the count of button presses and releases since the last call.
 pub(crate) fn take_button_changes() -> u64 {
     BUTTON_CHANGES.swap(0, Ordering::Relaxed)
@@ -147,11 +176,25 @@ pub(crate) fn take_button_changes() -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Kept {
+    NotKept = 0,
     Captured = 1,
     MapOpen = 2,
     F10Menu = 3,
     NoFocus = 4,
     NoPosition = 5,
+}
+
+impl Kept {
+    pub(crate) fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Captured,
+            2 => Self::MapOpen,
+            3 => Self::F10Menu,
+            4 => Self::NoFocus,
+            5 => Self::NoPosition,
+            _ => Self::NotKept,
+        }
+    }
 }
 
 /// Whether the mouse's own values go to the title now, or why not.
@@ -242,6 +285,7 @@ pub(crate) fn note_message(hwnd: HWND, message: u32, wparam: usize, lparam: isiz
     if !TRACKING.load(Ordering::Relaxed) {
         return;
     }
+    TITLE_WINDOW.store(hwnd as usize, Ordering::Relaxed);
     let (x, y) = (
         (lparam & 0xffff) as i16 as i32,
         ((lparam >> 16) & 0xffff) as i16 as i32,
@@ -327,6 +371,23 @@ fn lost_focus() {
     BUTTONS_PRESSED.store(0, Ordering::Relaxed);
     BUTTONS_PRESSED_MAPPINGS.store(0, Ordering::Relaxed);
     clear_notches();
+}
+
+// ---------------------------------------------------------------------------
+// The menus (`crate::menumappings`).
+// ---------------------------------------------------------------------------
+
+/// The cursor mappings are in a resolver and the mouse events go to the
+/// mapper (`LARP_MENU_MAPPINGS`).
+static MENU_MAPPINGS_LIVE: AtomicBool = AtomicBool::new(false);
+
+/// The mouse goes to the title's mapper now (`crate::menumappings`).
+pub(crate) fn menu_mappings_live() -> bool {
+    MENU_MAPPINGS_LIVE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_menu_mappings_live() {
+    MENU_MAPPINGS_LIVE.store(true, Ordering::Relaxed);
 }
 
 #[cfg(test)]
