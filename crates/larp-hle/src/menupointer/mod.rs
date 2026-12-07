@@ -110,6 +110,8 @@ mod click;
 use click::*;
 mod wheel;
 use wheel::*;
+mod tabs;
+use tabs::*;
 
 const PREFERRED: usize = 0x1_4000_0000;
 
@@ -183,6 +185,10 @@ const RANGED_TYPE_ID: usize = 0x0686_7658;
 /// (slot 29), a normalized position `0x2336600(this, t: f32)` (slot 30).
 const RANGED_STEP: usize = 0x0233_6470;
 const RANGED_STEP_CODE: [u8; 10] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x85, 0xd2, 0x0f, 0x84];
+/// The tab's selectable (`0x1461ba540`): slots 0..2 and the ones noted.
+const TAB_VTABLE: usize = 0x061b_a540;
+const TAB_FIRST: [usize; 3] = [0x0232_9990, 0x022f_9850, 0x0232_9660];
+const TAB_SLOTS: [(usize, usize); 2] = [(0, 0x0232_9990), (8, 0x0232_9a90)];
 /// The tab control (`0x1461ba3e0`, 0x2d8 bytes): type id read by `0x232c380`
 /// (`[0x146868fb8]`), current index `+0x290`, count `+0x288`; `0x232be50(this,
 /// old, dir)` applies a new index (what LB/RB's `0x232be00`/`0x232bdb0` call
@@ -326,8 +332,17 @@ struct State {
     /// A bar being dragged: (item, ranged behaviour, bar rect), last position.
     drag: Option<(u64, u64, [f32; 4])>,
     drag_t: f32,
+    /// The tab control of the screen and its header widgets in index order.
+    tab_control: u64,
+    tab_headers: Vec<u64>,
+    /// The screen's `rage__fwuiTabHeaderControl` (Settings' tab bar), if any.
+    tab_header: u64,
     moves_seen: u64,
     cursor_logged: (u64, u64, u64, u64),
+    /// The tabs of the focused screen (scanned every ~0.25 s) and for which root.
+    tabs: Vec<(u64, u64)>,
+    tabs_root: u64,
+    tabs_scan_us: u64,
 }
 
 impl State {
@@ -342,8 +357,14 @@ impl State {
             pointer: 0,
             drag: None,
             drag_t: -1.0,
+            tab_control: 0,
+            tab_headers: Vec::new(),
+            tab_header: 0,
             moves_seen: 0,
             cursor_logged: (0, 0, 0, 0),
+            tabs: Vec::new(),
+            tabs_root: 0,
+            tabs_scan_us: 0,
         }
     }
 
@@ -718,15 +739,224 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                 );
             }
         }
+        // The tabs of this screen, from its widget tree (not from events).
+        if st.tabs_root != root || now.saturating_sub(st.tabs_scan_us) > 250_000 {
+            // SAFETY: the owner thread; the root's live widget tree.
+            let tabs = scan_tabs(base, top_widget(r.widget));
+            // The tab control: from the list's top widget, then from the tops of the
+            // screen's hotkeys (Tab/Q live on the full-screen widget), until found;
+            // the last one found is kept while it stays the control's.
+            let mut origins = vec![top_widget(r.widget)];
+            for (cell, seen) in HOT_LIVE.iter().zip(HOT_SEEN.iter()) {
+                let h = cell.load(Ordering::Acquire);
+                // Only hotkeys whose handler ran lately (as `log_hotkeys`).
+                if h != 0
+                    && now.saturating_sub(seen.load(Ordering::Relaxed)) <= 3_000_000
+                    && is_behaviour(base, h, HOTKEY_VTABLE, HOTKEY_BYTES)
+                    && let Some(w) = nav_widget(h)
+                {
+                    let t = top_widget(w);
+                    if !origins.contains(&t) {
+                        origins.push(t);
+                    }
+                }
+            }
+            let kept = st.tab_control != 0 && is_behaviour(base, st.tab_control, CONTROL_VTABLE, CONTROL_BYTES);
+            let control = if kept {
+                nav_widget(st.tab_control).map(|w| (st.tab_control, w))
+            } else {
+                // SAFETY: as above.
+                origins.iter().find_map(|&o| scan_control(base, o))
+            };
+            // The Settings' tab bar: a `rage__fwuiTabHeaderControl` widget (kept while it stays one).
+            let tab_header = if st.tab_header != 0 && is_tab_header(st.tab_header) && widget_visible(st.tab_header) {
+                Some(st.tab_header)
+            } else {
+                origins.iter().find_map(|&o| scan_tab_header(o))
+            };
+            if tab_header.unwrap_or(0) != st.tab_header {
+                static LINES: AtomicU32 = AtomicU32::new(0);
+                if LINES.fetch_add(1, Ordering::Relaxed) < 40 {
+                    let h = tab_header.unwrap_or(0);
+                    // SAFETY: the owner thread; a header by its class (or 0: nothing read).
+                    let (items, index, rect) = (tab_header_items(base, h), if h != 0 { rd::<i32>(h + HEADER_INDEX) } else { -1 }, widget_rect(base, h));
+                    let list: Vec<String> = items.iter().map(|(i, w, r)| format!("{i}:{w:#x}@{r:?}")).collect();
+                    tracing::info!(
+                        root = format_args!("{root:#x}"),
+                        header = format_args!("{h:#x}"),
+                        index,
+                        rect = ?rect,
+                        tabs = items.len(),
+                        list = %list.join(" "),
+                        "menu pointer: tab bar (rage__fwuiTabHeaderControl) on screen: click = 0x2a2eb70(header, index)"
+                    );
+                }
+            }
+            st.tab_header = tab_header.unwrap_or(0);
+            if st.tab_header != 0 {
+                note_tab_bar(st.tab_header);
+            }
+            if control.is_none() && tab_header.is_none() && st.tabs_root != root {
+                static LINES: AtomicU32 = AtomicU32::new(0);
+                if LINES.fetch_add(1, Ordering::Relaxed) < 20 {
+                    tracing::info!(
+                        root = format_args!("{root:#x}"),
+                        origins = origins.len(),
+                        "menu pointer: no tab control nor tab bar in the widget trees looked at (list top + hotkeys' tops)"
+                    );
+                }
+            }
+            let (control_beh, headers) = match control {
+                Some((c, w)) => {
+                    // SAFETY: the owner thread; the live control (0x2d8 bytes).
+                    let count = rd::<u32>(c + 0x288) as usize;
+                    // SAFETY: as above.
+                    (c, tab_headers(base, w, count.min(32)))
+                }
+                None => (0, Vec::new()),
+            };
+            if control_beh != st.tab_control || headers.len() != st.tab_headers.len() {
+                static LINES: AtomicU32 = AtomicU32::new(0);
+                if LINES.fetch_add(1, Ordering::Relaxed) < 40 {
+                    // SAFETY: the owner thread; the live control.
+                    let (index, count) = if control_beh != 0 {
+                        (rd::<i32>(control_beh + 0x290), rd::<i32>(control_beh + 0x288))
+                    } else {
+                        (-1, -1)
+                    };
+                    let list: Vec<String> = headers
+                        .iter()
+                        // SAFETY: as above; live header widgets.
+                        .map(|&w| format!("{:?}", widget_rect(base, w)))
+                        .collect();
+                    tracing::info!(
+                        root = format_args!("{root:#x}"),
+                        control = format_args!("{control_beh:#x}"),
+                        index,
+                        count,
+                        headers = headers.len(),
+                        rects = %list.join(" "),
+                        "menu pointer: tab control on screen (headers = its widget level with `count` visible widgets, x order) [I]"
+                    );
+                }
+            }
+            st.tab_control = control_beh;
+            st.tab_headers = headers;
+            let changed = st.tabs_root != root || tabs.len() != st.tabs.len();
+            st.tabs = tabs;
+            st.tabs_root = root;
+            st.tabs_scan_us = now;
+            if changed {
+                static LINES: AtomicU32 = AtomicU32::new(0);
+                if LINES.fetch_add(1, Ordering::Relaxed) < 40 {
+                    let list: Vec<String> = st
+                        .tabs
+                        .iter()
+                        .take(16)
+                        // SAFETY: the owner thread; live tab widgets.
+                        .map(|&(t, w)| format!("{t:#x}@{:?}{}", widget_rect(base, w), if widget_visible(w) { "" } else { "(hidden)" }))
+                        .collect();
+                    tracing::info!(
+                        root = format_args!("{root:#x}"),
+                        tabs = st.tabs.len(),
+                        list = %list.join(" "),
+                        "menu pointer: tabs on screen: {} (tab selectables found in the screen's widget tree)",
+                        st.tabs.len()
+                    );
+                }
+            }
+        }
         // Left click (noted by the window's thread), done here with the title's functions.
         let click_at = [f32::from_bits(CLICK_POS_X.load(Ordering::Relaxed)), f32::from_bits(CLICK_POS_Y.load(Ordering::Relaxed))];
         if CLICK_PENDING.load(Ordering::Relaxed) && !click_on_unfocused(click_at) && CLICK_PENDING.swap(false, Ordering::Relaxed) {
             let pos = [f32::from_bits(CLICK_POS_X.load(Ordering::Relaxed)), f32::from_bits(CLICK_POS_Y.load(Ordering::Relaxed))];
             let p = ui_point(&r.canvas, pos);
             let item = p.and_then(|p| r.items.iter().find(|i| contains(&i.rect, p)).copied());
+            let tab = p.and_then(|p| tab_at(base, &st.tabs, p));
+            // A header of the tab control: select that index the control's way.
+            let header = p.and_then(|p| {
+                st.tab_headers
+                    .iter()
+                    // SAFETY: the owner thread; live header widgets.
+                    .position(|&w| contains(&widget_rect(base, w), p))
+            });
             static LINES: AtomicU32 = AtomicU32::new(0);
             let log = LINES.fetch_add(1, Ordering::Relaxed) < 40;
-            if let Some(item) = item {
+            // The tab bar (`rage__fwuiTabHeaderControl`): a tab, or the arrows
+            // beside it (on the world map it is the map frame's: `map_frame`).
+            let bar_hit = p
+                .filter(|_| item.is_none() && st.tab_header != 0)
+                // SAFETY: the owner thread; the header checked by class inside.
+                .and_then(|p| tab_header_hit(base, st.tab_header, p));
+            if let Some(hit) = bar_hit {
+                // SAFETY: the owner thread.
+                let (from, to, done) = tab_header_select(base, st.tab_header, &hit);
+                if done {
+                    ACCEPTED.fetch_add(1, Ordering::Relaxed);
+                }
+                if log {
+                    let what = match hit {
+                        TabHit::Tab(_) => "tab",
+                        TabHit::Prev => "previous arrow",
+                        TabHit::Next => "next arrow",
+                    };
+                    tracing::info!(
+                        header = format_args!("{:#x}", st.tab_header),
+                        what,
+                        from,
+                        to,
+                        done,
+                        "menu pointer: click on the tab bar: 0x2a2eb70(header, index) (not done: same tab or a change running)"
+                    );
+                }
+            } else if let Some(target) = header.filter(|_| item.is_none() && is_behaviour(base, st.tab_control, CONTROL_VTABLE, CONTROL_BYTES)) {
+                let control = st.tab_control;
+                type ApplyFn = unsafe extern "C" fn(u64, i32, u8);
+                // SAFETY: the owner thread; the live control: what 0x232be00/0x232bdb0
+                // do, with the clicked index instead of the next or previous one.
+                let (from, to) = {
+                    let from = rd::<i32>(control + 0x290);
+                    let to = target as i32;
+                    // SAFETY of the write (memcheck's contract): `control + 0x290` is
+                    // the index field of the tab control this look found by its class
+                    // (0x2d8 bytes), title memory no Rust value owns; the control is
+                    // alive for the look (the title frees its screens on this, its UI
+                    // thread); the title writes the index only on this thread, as LB/RB
+                    // do; `to` is a header's index below the control's count, a value
+                    // it stores there.
+                    if from != to && crate::memcheck::write::<i32>((control + 0x290) as usize, to) {
+                        std::mem::transmute::<usize, ApplyFn>(base + TAB_APPLY)(control, from, u8::from(to > from));
+                    }
+                    (from, rd::<i32>(control + 0x290))
+                };
+                ACCEPTED.fetch_add(1, Ordering::Relaxed);
+                if log {
+                    tracing::info!(
+                        control = format_args!("{control:#x}"),
+                        from,
+                        to,
+                        clicked = target,
+                        "menu pointer: tab clicked: index {from} -> {to} (control +0x290 and 0x232be50, as LB/RB do)"
+                    );
+                }
+            } else if let Some((tab_sel, tab_widget, rect)) = tab.filter(|_| item.is_none()) {
+                // A tab: its selectable's activation (the same end, 0x2329e60, as its accept).
+                // SAFETY: the owner thread; a live tab widget.
+                let (sel, kind, first, second) = accept(base, tab_widget);
+                ACCEPTED.fetch_add(1, Ordering::Relaxed);
+                if log {
+                    tracing::info!(
+                        tab = format_args!("{tab_sel:#x}"),
+                        widget = format_args!("{tab_widget:#x}"),
+                        rect = ?rect,
+                        behaviour = format_args!("{sel:#x}"),
+                        kind,
+                        result_click = first,
+                        result_accept = second,
+                        "menu pointer: click on a tab: its selectable activated (0x232cc00 -> 0x2329e60)"
+                    );
+                }
+            } else if let Some(item) = item {
                 let x = p.map_or(0.0, |p| p[0]);
                 let y = p.map_or(0.0, |p| p[1]);
                 // SAFETY: the owner thread; a live item.
@@ -863,6 +1093,47 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                 }
             }
         }
+        // Wheel over the tab bar: previous / next tab, the control's own LB/RB.
+        let wheel_peek = WHEEL_STEPS.load(Ordering::Relaxed);
+        if wheel_peek != 0 && is_behaviour(base, st.tab_control, CONTROL_VTABLE, CONTROL_BYTES) {
+            // SAFETY: the owner thread; the live control.
+            let over = nav_widget(st.tab_control).map(|w| widget_rect(base, w));
+            if let (Some(bar_rect), Some(p)) = (over, ui_point(&r.canvas, pos))
+                && contains(&bar_rect, p)
+            {
+                let wheel = WHEEL_STEPS.swap(0, Ordering::Relaxed);
+                type StepFn = unsafe extern "C" fn(u64) -> u8;
+                let f = if wheel > 0 { TAB_PREV } else { TAB_NEXT };
+                for _ in 0..wheel.unsigned_abs().min(4) {
+                    // SAFETY: the owner thread; the live control.
+                    std::mem::transmute::<usize, StepFn>(base + f)(st.tab_control);
+                }
+                static LINES: AtomicU32 = AtomicU32::new(0);
+                if LINES.fetch_add(1, Ordering::Relaxed) < 20 {
+                    // SAFETY: as above.
+                    let index = rd::<i32>(st.tab_control + 0x290);
+                    tracing::info!(wheel, index, "menu pointer: wheel over the tab bar: the control's previous/next (0x232be00/0x232bdb0)");
+                }
+            }
+        }
+        // Wheel over the Settings' tab bar: previous / next tab (one per notch
+        // batch; a change running takes no other, as with LB/RB).
+        if WHEEL_STEPS.load(Ordering::Relaxed) != 0 && st.tab_header != 0 && is_tab_header(st.tab_header) {
+            // SAFETY: the owner thread; a header by its class.
+            let bar = widget_rect(base, st.tab_header);
+            if let Some(p) = ui_point(&r.canvas, pos)
+                && contains(&bar, p)
+            {
+                let wheel = WHEEL_STEPS.swap(0, Ordering::Relaxed);
+                let hit = if wheel > 0 { TabHit::Prev } else { TabHit::Next };
+                // SAFETY: the owner thread.
+                let (from, to, done) = tab_header_select(base, st.tab_header, &hit);
+                static LINES: AtomicU32 = AtomicU32::new(0);
+                if LINES.fetch_add(1, Ordering::Relaxed) < 20 {
+                    tracing::info!(wheel, from, to, done, "menu pointer: wheel over the tab bar: 0x2a2ead0/0x2a2ea40 then 0x2a2eb70");
+                }
+            }
+        }
         // Wheel: the title's D-pad step per notch in the focused list (the list
         // scrolls with its focus, as with the pad; the PC build's `4df358` calls its
         // nav step the same way). The focused item's leaf; no focused item
@@ -941,6 +1212,26 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                     "menu pointer: wheel: the D-pad's step in the focused list (0x232fe90, message 0x63179f0 {{dx, dy}}; 2 = moved, the list scrolls with it)"
                 );
             }
+        }
+    }
+}
+
+/// Live tab selectables (noted by their event handler; the dumps log their rects).
+static TAB_LIVE: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+
+unsafe extern "C" fn on_tab(id: u32, this: u64) {
+    if id == 0 {
+        for cell in &TAB_LIVE {
+            let _ = cell.compare_exchange(this, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+        return;
+    }
+    if TAB_LIVE.iter().any(|c| c.load(Ordering::Relaxed) == this) {
+        return;
+    }
+    for cell in &TAB_LIVE {
+        if cell.compare_exchange(0, this, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            return;
         }
     }
 }
@@ -1058,6 +1349,12 @@ unsafe fn frame_update(base: usize) {
         }
         IN_TICK.with(|c| c.set(true));
         FROM_FRAME.with(|c| c.set(true));
+        if menu_on() {
+            // SAFETY: the UI's owner thread with its store locked.
+            tab_page_frame(base);
+            // SAFETY: as above.
+            tab_bar_frame(base, &roots_seen);
+        }
         for root in roots_seen {
             // SAFETY: the UI's owner thread with its store locked; every call's bytes matched at install.
             tick(base, &mut st, root, thread);
@@ -1146,6 +1443,7 @@ fn summary() {
         unreadable_reads = UNREADABLE.swap(0, Ordering::Relaxed),
         not_widgets = NOT_WIDGET.swap(0, Ordering::Relaxed),
         bad_behaviour_lists = BAD_BEHAVIOURS.swap(0, Ordering::Relaxed),
+        tab_bar_selects = TAB_SELECTS.swap(0, Ordering::Relaxed),
         native_focus = NATIVE_FOCUS.swap(0, Ordering::Relaxed),
         native_refused = NATIVE_REFUSED.swap(0, Ordering::Relaxed),
         cross_refused_before_drop = CROSS_REFUSED_EARLY.swap(0, Ordering::Relaxed),
@@ -1389,6 +1687,68 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
 // Install.
 // ---------------------------------------------------------------------------
 
+/// A class's vtable slots through a noting thunk `callback(slot, this)`.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_class(base: usize, name: &str, vtable: usize, first: [usize; 3], slots: &[(usize, usize)], callback: usize) {
+    // SAFETY: `base` is the mapped title image and no title thread runs yet (the caller's
+    // promise): only the class's `.rdata` slots and our own allocation are read and written.
+    unsafe {
+        let slot_now = |slot: usize| -> usize {
+            // SAFETY: inside the mapped image (checked below).
+            ((base + vtable + slot * 8) as *const usize).read_unaligned()
+        };
+        let holds = |slot: usize, function: usize| -> bool {
+            slot_now(slot) == base + function
+                || crate::vtslot::original_at(base + vtable + slot * 8) == Some(base + function)
+        };
+        if vtable + 0x100 > image_size(base) || (0..3).any(|i| !holds(i, first[i])) || slots.iter().any(|&(slot, f)| !holds(slot, f)) {
+            tracing::warn!(name, "menu pointer: not build 1.0.2.1's vtable: class not noted");
+            return;
+        }
+        let codes: Vec<Vec<u8>> = slots
+            .iter()
+            .map(|&(slot, _)| crate::vtslot::thunk_with(slot as u32, callback, slot_now(slot)))
+            .collect();
+        let stride = codes.iter().map(Vec::len).max().unwrap_or(0).next_multiple_of(16);
+        let bytes = stride * codes.len();
+        // SAFETY: a fresh allocation of ours.
+        let page = VirtualAlloc(std::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+        if page == 0 {
+            return;
+        }
+        for (i, code) in codes.iter().enumerate() {
+            // SAFETY: inside our allocation.
+            std::ptr::copy_nonoverlapping(code.as_ptr(), (page + i * stride) as *mut u8, code.len());
+        }
+        let mut old = 0;
+        // SAFETY: our allocation.
+        if VirtualProtect(page as _, bytes, PAGE_EXECUTE_READ, &mut old) == 0 {
+            return;
+        }
+        let mut written = 0;
+        for (i, &(slot, _)) in slots.iter().enumerate() {
+            let at = base + vtable + slot * 8;
+            let expected = slot_now(slot);
+            let mut was = 0;
+            // SAFETY: an 8-byte pointer in `.rdata`, read above; no title thread runs.
+            {
+                if VirtualProtect(at as _, 8, PAGE_READWRITE, &mut was) == 0 {
+                    continue;
+                }
+                if (at as *const usize).read_unaligned() == expected {
+                    (at as *mut usize).write_unaligned(page + i * stride);
+                    written += 1;
+                    crate::vtslot::note(at, expected);
+                }
+                VirtualProtect(at as _, 8, was, &mut was);
+            }
+        }
+        tracing::info!(name, slots = written, "menu pointer: class noted (its objects are logged with their rects in the dumps)");
+    }
+}
+
 /// Our cursor update after the UI's queue drain in `0x31f560`.
 ///
 /// # Safety
@@ -1519,8 +1879,11 @@ pub unsafe fn install(base: usize) {
             && bytes_match(base, RANGED_TYPE_READ, &RANGED_TYPE_READ_CODE)
             && bytes_match(base, ACTIVATE, &ACTIVATE_CODE)
             && bytes_match(base, CONTROL_TYPE_READ, &CONTROL_TYPE_READ_CODE)
+            && bytes_match(base, TAB_APPLY, &TAB_APPLY_CODE)
             && bytes_match(base, ADJ_TYPE_READ, &ADJ_TYPE_READ_CODE)
             && bytes_match(base, ADJ_MESSAGE_TYPE, &ADJ_MESSAGE_TYPE_CODE)
+            && bytes_match(base, TAB_PREV, &TAB_PREV_CODE)
+            && bytes_match(base, TAB_NEXT, &TAB_NEXT_CODE)
             && HANDLERS.iter().zip(HANDLER_CODES.iter()).all(|(&f, c)| bytes_match(base, f, c))
             && bytes_match(base, RANGED_STEP, &RANGED_STEP_CODE)
             && bytes_match(base, RANGED_SET, &RANGED_SET_CODE)
@@ -1539,8 +1902,13 @@ pub unsafe fn install(base: usize) {
             && bytes_match(base, WIDGET_TYPE_READ, &WIDGET_TYPE_READ_CODE)
             && bytes_match(base, TAB_HEADER_TYPE_READ, &TAB_HEADER_TYPE_READ_CODE)
             && bytes_match(base, TAB_ITEM_TYPE_READ, &TAB_ITEM_TYPE_READ_CODE)
+            && bytes_match(base, TAB_SELECT, &TAB_SELECT_CODE)
+            && bytes_match(base, TAB_NEXT_VISIBLE, &TAB_NEXT_VISIBLE_CODE)
+            && bytes_match(base, TAB_PREV_VISIBLE, &TAB_PREV_VISIBLE_CODE)
             && bytes_match(base, ACCEPT_TYPE_READ, &ACCEPT_TYPE_READ_CODE)
             // The type ids are joaat of the class names (initialized data).
+            && bytes_match(base, TAB_HEADER_TYPE_ID, &0xc717_cd6e_u32.to_le_bytes())
+            && bytes_match(base, TAB_ITEM_TYPE_ID, &0x0966_3b0d_u32.to_le_bytes())
             && bytes_match(base, ACCEPT_TYPE_ID, &0x4557_a5df_u32.to_le_bytes())
             && bytes_match(base, RESET_SINGLE_TYPE_ID, &0x8e7c_f5a6_u32.to_le_bytes())
             && bytes_match(base, FOCUSED_WIDGET, &FOCUSED_WIDGET_CODE);
@@ -1553,6 +1921,12 @@ pub unsafe fn install(base: usize) {
             tracing::warn!("menu pointer: not build 1.0.2.1's code: no mouse on the menus' items");
             return;
         }
+        // The tab bar's own input object (LB/RB's path): its handler, its
+        // vtable's slot 21 and the ItemNavigate type id, all 1.0.2.1's.
+        let tab_page_ok = bytes_match(base, TAB_INPUT_HANDLER, &TAB_INPUT_HANDLER_CODE)
+            && bytes_match(base, TAB_INPUT_VTABLE + 21 * 8, &((base + TAB_INPUT_HANDLER) as u64).to_le_bytes())
+            && bytes_match(base, NAV_MESSAGE_TYPE_ID, &NAV_MESSAGE_TYPE_VALUE.to_le_bytes());
+        TAB_PAGE_OK.store(tab_page_ok, Ordering::Relaxed);
         // The panels' scroll (the right stick's message): the handler, its
         // vtable's slot 21, the speed, the type getter and the type id, 1.0.2.1's.
         let secondary_ok = bytes_match(base, SECONDARY_SCROLL_HANDLER, &SECONDARY_SCROLL_HANDLER_CODE)
@@ -1578,6 +1952,12 @@ pub unsafe fn install(base: usize) {
         tracing::info!(
             ok = ctx_ok,
             "menu pointer: input contexts known (screen + 0x1f8, vtable 0x14619e180): two focused screens of different contexts get one input"
+        );
+        tracing::info!(
+            ok = tab_page_ok,
+            handler = format_args!("{:#x}", PREFERRED + TAB_INPUT_HANDLER),
+            vtable = format_args!("{:#x}", PREFERRED + TAB_INPUT_VTABLE),
+            "menu pointer: tab clicks go as LB/RB (ItemNavigatePage to the bar's input object, header + 0x1d8) when ok; else 0x2a2eb70"
         );
         // Each slot holds build 1.0.2.1's function, or the UI probe's thunk of it.
         let slot_now = |slot: usize| -> usize {
@@ -1645,6 +2025,7 @@ pub unsafe fn install(base: usize) {
         // SAFETY: the caller's promise.
         install_hotkeys(base);
         // SAFETY: the caller's promise.
+        install_class(base, "tab selectable", TAB_VTABLE, TAB_FIRST, &TAB_SLOTS, on_tab as *const () as usize);
         // SAFETY: the caller's promise.
         install_frame(base);
         tracing::info!(
@@ -1661,6 +2042,21 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_just_below_the_settings_tab_bar_hits_its_tab() {
+        // Build #12: the bar [160, 152, 1816, 72], the click (682.7, 229.9).
+        let bar = [160.0, 152.0, 1816.0, 72.0];
+        let p = [682.701_35, 229.889_14];
+        assert!(!contains(&bar, p));
+        assert!(contains(&tab_band(&bar), p));
+        let q = into_bar(&bar, p);
+        assert!(contains(&bar, q));
+        // Tab 1 ("CONTROL SCHEME") spans 408.45..899.1.
+        assert!(q[0] >= 408.45 && q[0] < 899.1);
+        // The Settings list (top 348) stays out of the band.
+        assert!(!contains(&tab_band(&bar), [682.0, 348.0]));
+    }
 
     #[test]
     fn wheel_direction_follows_the_lists_axis() {
