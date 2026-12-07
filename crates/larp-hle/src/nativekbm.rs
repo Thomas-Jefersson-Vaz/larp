@@ -503,6 +503,21 @@ unsafe extern "C" fn tick_hook() {
         crate::playerstate::tick();
     }
     let original = ORIGINAL_TICK.load(Ordering::Acquire);
+    if crate::menumappings::recompile_pending() {
+        // `keymap::apply`: compiled before the title's update, the mapper's
+        // lock held across both (recursive: the update takes it again), so
+        // the update's first step rebuilds the action bindings from the new
+        // data before anything reads them (`crate::menumappings::recompile_at_update_start`).
+        let _ = input_state::with_mapper_lock(|| {
+            let ran = crate::menumappings::recompile_at_update_start();
+            // SAFETY: the detour stored the copy before the hook could be reached.
+            unsafe { std::mem::transmute::<usize, VoidFn>(original)() };
+            if ran {
+                crate::menumappings::after_update_rebuild();
+            }
+        });
+        return;
+    }
     // SAFETY: the detour stored the copy before the hook could be reached.
     unsafe { std::mem::transmute::<usize, VoidFn>(original)() };
 }

@@ -70,7 +70,8 @@
 //! 3. With `LARP_NATIVE_KEYMAP=1` (`crate::keymap`, alone or with the
 //!    above) the same compile detour also puts in the keys by action: a
 //!    second set of ours (`larp_keys`) and two named + compiled sources per
-//!    binding (the named-source map grows to as many groups as needed).
+//!    binding (the named-source map grows to as many groups as needed), and
+//!    the event detour compiles again when `keymap::apply` asks.
 //!
 //! Hook patterns as `crate::menucursor` (the code bytes of build 1.0.2.1 are
 //! compared before anything is written or called; another build gets no
@@ -845,6 +846,8 @@ fn note_live() {
     }
 }
 
+/// The resolvers our mappings went into (compiled again on `keymap::apply`).
+static RESOLVERS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// In place of `COMPILE`: the title's compile, then ours.
 unsafe extern "C" fn compile_hook(resolver: usize) {
@@ -930,6 +933,12 @@ unsafe fn inject(resolver: usize) {
             );
         }
         return;
+    }
+    {
+        let mut list = RESOLVERS.lock().unwrap_or_else(|e| e.into_inner());
+        if !list.contains(&resolver) {
+            list.push(resolver);
+        }
     }
     let menu = *MAPPINGS_ON;
     let keys = *KEYS_ON;
@@ -1329,6 +1338,130 @@ fn is_key_source(source: u32) -> bool {
     KEY_SOURCES.lock().unwrap_or_else(|e| e.into_inner()).contains(&source)
 }
 
+/// The mapper's busy count (`0x1ba5240`): the title compiles only while it
+/// is 0 (`0x1c82340`), and `0x1405270` rebuilds the bindings only then.
+const MAPPER_BUSY: usize = MAPPER + 0x28;
+/// "Rebuild the action bindings" (`mapper + 0x2788`, byte): set by the
+/// resolver's listener after every compile (`0x5895ff0` -> `0x5896050` ->
+/// `0x58961e0(mapper, resolver, 1)` -> `0x58962c0`), taken at the START of
+/// the mapper's update by `0x1405270`, which destroys and makes again every
+/// binding object of every action record (`0x1405320`); `0x41cb330` then
+/// empties both per-frame sets of changed bindings (`0x4db8710`, mapper
+/// `+0x320`/`+0x7c0`) before anything in the update reads them.
+const MAPPER_REBUILD: usize = MAPPER + 0x2788;
+/// The action records (count, array of 0x160-byte records; a record's
+/// binding objects: `+4` count, `+8` array).
+const RECORDS_COUNT: usize = MAPPER + 0x44;
+const RECORDS: usize = MAPPER + 0x48;
+const RECORD_SIZE: usize = 0x160;
+
+/// The action records and the binding objects they hold now (read under
+/// the mapper's lock).
+fn binding_objects() -> (usize, usize) {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: the mapper's fields inside the image (checked at install) and
+    // its record array, read under its lock on the mapper's thread.
+    unsafe {
+        let count = ((base + RECORDS_COUNT) as *const u32).read() as usize;
+        let records = ((base + RECORDS) as *const usize).read();
+        if records == 0 || count > 0x4000 {
+            return (count, 0);
+        }
+        let bindings = (0..count).map(|i| ((records + i * RECORD_SIZE + 4) as *const u32).read() as usize).sum();
+        (count, bindings)
+    }
+}
+
+/// `crate::keymap::apply` was asked and not done yet.
+pub(crate) fn recompile_pending() -> bool {
+    *KEYS_ON && BASE.load(Ordering::Acquire) != 0 && crate::keymap::recompile_asked()
+}
+
+/// `crate::keymap::apply`, at the START of the mapper's update
+/// (`crate::nativekbm`'s tick, the mapper's lock held across this and the
+/// title's update): the compile wipes the resolver's compiled source map
+/// (its arrays freed), which every binding object points into (`+0x10`), and
+/// only flags the rebuild. The title compiles outside its update and the
+/// update's first step rebuilds the bindings; compiled from the event
+/// detour (the middle of the update, the old place), the update went on
+/// with the old bindings over freed arrays (a crash after "restore all",
+/// `0x54cf590` -> `0xee8afb`: a binding of the changed set with a garbage
+/// vtable; ). `false`: not run now
+/// (the mapper is busy: as the title, wait).
+pub(crate) fn recompile_at_update_start() -> bool {
+    if !recompile_pending() {
+        return false;
+    }
+    let busy = {
+        let base = BASE.load(Ordering::Acquire);
+        // SAFETY: a field of the mapper inside the image, under its lock.
+        unsafe { ((base + MAPPER_BUSY) as *const u32).read() }
+    };
+    if busy != 0 {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(busy, "keymap: apply waits: the mapper is busy (+0x28), the title does not compile then either");
+        }
+        return false;
+    }
+    if !crate::keymap::take_recompile() {
+        return false;
+    }
+    let (records, before) = binding_objects();
+    recompile();
+    tracing::info!(
+        changed = crate::keymap::queued_changes(),
+        records,
+        bindings_before = before,
+        rebuild_flag = read_u8(MAPPER_REBUILD),
+        frame = larp_gpu::frame::current(),
+        "keymap: apply ran in the tick under the lock (before the title's update: its first step, 0x1405270, rebuilds the action bindings from the new data; rebuild_flag must be 1 here)"
+    );
+    true
+}
+
+/// After the title's update that followed [`recompile_at_update_start`]:
+/// the rebuild must have been done (flag taken) in that update.
+pub(crate) fn after_update_rebuild() {
+    let flag = read_u8(MAPPER_REBUILD);
+    let (records, after) = binding_objects();
+    if flag == 0 {
+        tracing::info!(
+            records,
+            bindings_after = after,
+            frame = larp_gpu::frame::current(),
+            "keymap: the title's update rebuilt the action bindings from the new data (0x1405270 took the flag; 0x41cb330 emptied the sets of changed bindings) before it read any"
+        );
+    } else {
+        tracing::warn!(
+            rebuild_flag = flag,
+            records,
+            bindings_after = after,
+            frame = larp_gpu::frame::current(),
+            "keymap: the title's update did NOT rebuild the action bindings after the compile (flag still set): bindings point into the old compiled data until it does"
+        );
+    }
+}
+
+/// The title's compile again for each resolver (our hook puts the keys in
+/// use in). On the mapper's thread, under its lock, at the start of its
+/// update ([`recompile_at_update_start`]).
+fn recompile() {
+    let base = BASE.load(Ordering::Acquire);
+    let list = RESOLVERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for &resolver in &list {
+        // SAFETY: the title's compile entry (our detour, bytes compared at
+        // install) with a resolver it compiled before, under the mapper's lock
+        // as its own callers (`0x1c823c0`) hold it.
+        unsafe { std::mem::transmute::<usize, CompileFn>(base + COMPILE)(resolver) };
+    }
+    tracing::info!(
+        resolvers = list.len(),
+        frame = larp_gpu::frame::current(),
+        "keymap: control data compiled again for the new keys (keymap::apply)"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The events.
 // ---------------------------------------------------------------------------
@@ -1401,6 +1534,14 @@ unsafe extern "C" fn process_events_hook() {
     // Under the mapper's lock, as the title's list of active contexts wants.
     crate::contextprobe::poll_active_contexts();
     crate::menucursor::watch_state();
+    // `keymap::apply` is NOT compiled here (the middle of the mapper's
+    // update: that crash); `crate::nativekbm`'s tick does it first.
+    if recompile_pending() && !input_state::tick_placed() {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::warn!("keymap: apply asked but the mapper's tick is not placed: the new keys wait (no compile in the middle of the update)");
+        }
+    }
     if live() {
         if input_state::delivers_mouse() {
             // The keyboard+mouse device sends the real mouse itself

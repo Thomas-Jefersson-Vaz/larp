@@ -64,7 +64,7 @@ pub(crate) fn update_ours() -> bool {
     UPDATE_OURS.load(Ordering::Relaxed)
 }
 
-/// The tick is in the mapper's update.
+/// The tick is in the mapper's update (`crate::keymap::apply` runs there).
 pub(crate) fn tick_placed() -> bool {
     TICK_IN.load(Ordering::Acquire)
 }

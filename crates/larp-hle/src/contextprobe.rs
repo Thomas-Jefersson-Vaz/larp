@@ -859,6 +859,8 @@ struct On {
 struct ActiveState {
     /// `None` until the first read.
     on: Option<Vec<On>>,
+    /// The keymap generation the Esc route was worked out with.
+    keymap_generation: u64,
     /// The table's Esc actions (rule R2).
     esc_actions: Vec<u32>,
     lines_window: u64,
@@ -869,6 +871,7 @@ struct ActiveState {
 
 static ACTIVE: Mutex<ActiveState> = Mutex::new(ActiveState {
     on: None,
+    keymap_generation: 0,
     esc_actions: Vec::new(),
     lines_window: 0,
     lines_dropped: 0,
@@ -1018,6 +1021,7 @@ unsafe fn poll_active() {
         state.lines_dropped = 0;
         state.changes_window = 0;
     }
+    let generation = crate::keymap::generation();
     let changed = state.on.as_deref() != Some(&on[..]);
     let hashes_changed = state.on.as_ref().is_none_or(|old| {
         old.len() != on.len() || old.iter().zip(&on).any(|(a, b)| a.hash != b.hash)
@@ -1035,11 +1039,12 @@ unsafe fn poll_active() {
             state.lines_dropped += 1;
         }
     }
-    if !hashes_changed && ESC_NOW.load(Ordering::Relaxed) != 0 {
+    if !hashes_changed && generation == state.keymap_generation && ESC_NOW.load(Ordering::Relaxed) != 0 {
         state.on = Some(on);
         return;
     }
-    if state.esc_actions.is_empty() {
+    if generation != state.keymap_generation {
+        state.keymap_generation = generation;
         state.esc_actions = crate::keymap::esc_cancel_actions();
     }
     let hashes: Vec<u32> = on.iter().map(|o| o.hash).collect();

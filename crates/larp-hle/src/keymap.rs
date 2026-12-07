@@ -75,6 +75,9 @@
 //! routed; its alias is EXCLUSIVE (as a prompt route's). At the press the
 //! first state route that holds (state and contexts) wins over the prompt
 //! and context routes. Declared in the table.
+//!
+//! Public API for the remapping screen (K4): [`bindings`], [`bindable_keys`],
+//! [`set_key`], [`reset`], [`reset_all`], [`conflicts`], [`save`], [`apply`].
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -311,6 +314,12 @@ pub struct Binding {
     pub keys: [Option<u32>; 2],
 }
 
+impl Binding {
+    fn differs(&self) -> bool {
+        self.keys != self.defaults
+    }
+}
+
 /// A key on two bindings that are on together.
 #[derive(Clone, Debug)]
 pub struct Conflict {
@@ -336,6 +345,13 @@ static LEGACY: LazyLock<bool> =
 static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| Mutex::new(load()));
 /// Our mappings went into a resolver at least once.
 static INJECTED: AtomicBool = AtomicBool::new(false);
+/// A compile is asked for (`apply`), done at the start of the mapper's update
+/// (`crate::nativekbm`'s tick, before the title's update: ).
+static RECOMPILE: AtomicBool = AtomicBool::new(false);
+/// The keys of each binding as they last went into the mapper ([`plan`]), by id.
+static IN_MAPPER: LazyLock<Mutex<HashMap<String, [Option<u32>; 2]>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Bindings whose keys differ from [`IN_MAPPER`] when `apply` was last asked.
+static QUEUED_CHANGES: AtomicU32 = AtomicU32::new(0);
 static PAD_KEYS_OFF_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// `LARP_NATIVE_KEYMAP=1` (with `LARP_NATIVE_KBM=1`).
@@ -375,6 +391,40 @@ pub(crate) fn pad_keys_off() -> bool {
 
 pub(crate) fn note_injected() {
     INJECTED.store(true, Ordering::Relaxed);
+}
+
+/// Taken by `crate::menumappings` at the start of the mapper's update.
+pub(crate) fn take_recompile() -> bool {
+    RECOMPILE.swap(false, Ordering::AcqRel)
+}
+
+/// A compile is asked for and not done yet (not taken).
+pub(crate) fn recompile_asked() -> bool {
+    RECOMPILE.load(Ordering::Acquire)
+}
+
+/// Bindings with other keys than the mapper has, counted when `apply` was asked.
+pub(crate) fn queued_changes() -> u32 {
+    QUEUED_CHANGES.load(Ordering::Relaxed)
+}
+
+/// How many `bindings` have other keys than `before` (by id; one missing
+/// from `before` counts if it has a key).
+fn changed_since(before: &HashMap<String, [Option<u32>; 2]>, bindings: &[Binding]) -> usize {
+    bindings
+        .iter()
+        .filter(|b| match before.get(&b.id) {
+            Some(keys) => *keys != b.keys,
+            None => b.keys.iter().any(Option::is_some),
+        })
+        .count()
+}
+
+/// The keys going into the mapper now (each [`plan`]).
+fn note_in_mapper(bindings: &[Binding]) {
+    let mut m = IN_MAPPER.lock().unwrap_or_else(|e| e.into_inner());
+    m.clear();
+    m.extend(bindings.iter().map(|b| (b.id.clone(), b.keys)));
 }
 
 fn table() -> std::sync::MutexGuard<'static, Table> {
@@ -934,6 +984,29 @@ fn parse_user(text: &str) -> Result<Vec<(String, [Option<String>; 2])>, String> 
     Ok(out)
 }
 
+fn render_user(bindings: &[Binding]) -> String {
+    let mut s = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\r\n<CustomMappings>\r\n");
+    let diffs: Vec<&Binding> = bindings.iter().filter(|b| b.differs()).collect();
+    if diffs.is_empty() {
+        s.push_str("  <Actions />\r\n");
+    } else {
+        s.push_str("  <Actions>\r\n");
+        for b in diffs {
+            s.push_str(&format!("    <Item key=\"{}\">\r\n", b.id));
+            for k in b.keys {
+                match k {
+                    Some(k) => s.push_str(&format!("      <Item>\r\n        <Item>{}</Item>\r\n      </Item>\r\n", key_name(k))),
+                    None => s.push_str("      <Item />\r\n"),
+                }
+            }
+            s.push_str("    </Item>\r\n");
+        }
+        s.push_str("  </Actions>\r\n");
+    }
+    s.push_str("</CustomMappings>\r\n");
+    s
+}
+
 fn load() -> Table {
     let (bindings, bad) = parse_default(DEFAULT_TSV);
     if !bad.is_empty() {
@@ -1005,6 +1078,42 @@ fn load() -> Table {
 /// The bindings, in the table's order (group by group).
 pub fn bindings() -> Vec<Binding> {
     table().bindings.clone()
+}
+
+/// Puts `key` (`None`: none) in `slot` (0 or 1) of binding `id`. Takes
+/// effect with [`apply`]; kept with [`save`].
+pub fn set_key(id: &str, slot: usize, key: Option<u32>) -> Result<(), String> {
+    if slot > 1 {
+        return Err(format!("slot {slot}: 0 or 1"));
+    }
+    if let Some(k) = key
+        && !(k < 0x100 && k != KEY_ESC_GAME && !is_alias(k) || (MOUSE_FIRST..MOUSE_END).contains(&k))
+    {
+        return Err(format!("{k:#x} is not a key or a mouse button"));
+    }
+    let mut t = table();
+    let i = *t.by_id.get(id).ok_or_else(|| format!("no binding {id}"))?;
+    t.bindings[i].keys[slot] = key;
+    bump();
+    tracing::debug!(id, slot, key = %key.map_or_else(|| "none".to_owned(), key_name), "keymap: key changed (apply() puts it in the mapper)");
+    Ok(())
+}
+
+/// Back to the table's keys for `id`.
+pub fn reset(id: &str) -> Result<(), String> {
+    let mut t = table();
+    let i = *t.by_id.get(id).ok_or_else(|| format!("no binding {id}"))?;
+    t.bindings[i].keys = t.bindings[i].defaults;
+    bump();
+    Ok(())
+}
+
+/// Every binding back to the table's keys.
+pub fn reset_all() {
+    for b in &mut table().bindings {
+        b.keys = b.defaults;
+    }
+    bump();
 }
 
 /// Not a player's action (scripts read the raw pad; minigames, replay,
@@ -1221,6 +1330,41 @@ pub fn conflicts() -> Vec<Conflict> {
     conflicts_of(&table().bindings)
 }
 
+/// Writes the user's file (only what differs; `.new` then renamed).
+pub fn save() -> Result<PathBuf, String> {
+    let t = table();
+    let path = t.path.clone().ok_or("no place for keymappings.xml")?;
+    let text = render_user(&t.bindings);
+    drop(t);
+    let tmp = path.with_extension("xml.new");
+    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    tracing::info!(path = %path.display(), "keymap: user key mappings written (only what differs)");
+    Ok(path)
+}
+
+/// Asks for the title's compile of its control data (in the mapper's next
+/// update), which puts the keys in use into the mapper. `false`: the
+/// keymap is not live (nothing to do).
+pub fn apply() -> bool {
+    if !*ON {
+        return false;
+    }
+    let changed = {
+        let t = table();
+        let before = IN_MAPPER.lock().unwrap_or_else(|e| e.into_inner());
+        changed_since(&before, &t.bindings)
+    };
+    QUEUED_CHANGES.store(u32::try_from(changed).unwrap_or(u32::MAX), Ordering::Relaxed);
+    let again = RECOMPILE.swap(true, Ordering::AcqRel);
+    tracing::info!(
+        changed,
+        already_queued = again,
+        "keymap: apply queued: {changed} bindings differ from what the mapper has; compiled at the start of the mapper's next update, under its lock, before the title's update rebuilds the action bindings"
+    );
+    true
+}
+
 // ---------------------------------------------------------------------------
 // What `crate::menumappings` puts in the resolver.
 // ---------------------------------------------------------------------------
@@ -1322,6 +1466,7 @@ pub(crate) fn plan(sequences: &dyn Fn(u32) -> Vec<u32>, stick: &dyn Fn(u32, u32)
     let mouse = crate::input_gates::gates().kbm_mouse;
     let mut t = table();
     register_routes(&t.bindings);
+    note_in_mapper(&t.bindings);
     let mut plan = Plan {
         slots: Vec::new(),
         mappings: Vec::new(),
@@ -1460,6 +1605,19 @@ pub(crate) fn has_binding(param: u32) -> bool {
     table().bindings.iter().any(|b| b.keys.iter().any(|&k| k.is_some() && slot_params(b, k, mouse).contains(&param)))
 }
 
+/// Bumped when the keys in use change (`set_key`, `reset`, `reset_all`):
+/// who caches what the table says (the Esc actions of `crate::contextprobe`)
+/// reads it again.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(Ordering::Relaxed)
+}
+
+fn bump() {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
 /// The actions Esc is a "back" of (rule R2, `crate::inputrules::esc_route`):
 /// a binding with `KEY_ESCAPE` that does not reach the mapper as the
 /// pause's 0xE8. From the keys in use, so a rebind follows.
@@ -1531,6 +1689,29 @@ mod tests {
             "real conflicts in the default table: {:?}",
             real.iter().map(|c| format!("{} {} x {}", c.key, c.first, c.second)).collect::<Vec<_>>()
         );
+    }
+
+    /// `apply`'s count: the bindings whose keys differ from what went into
+    /// the mapper (one key changed = 1; "restore all" = every changed one).
+    #[test]
+    fn changed_since_counts_bindings_with_other_keys() {
+        let (mut bindings, _) = parse_default(DEFAULT_TSV);
+        let before: HashMap<String, [Option<u32>; 2]> = bindings.iter().map(|b| (b.id.clone(), b.keys)).collect();
+        assert_eq!(changed_since(&before, &bindings), 0);
+        let one = if bindings[0].keys[0] == Some(0x55) { Some(0x56) } else { Some(0x55) };
+        bindings[0].keys[0] = one;
+        assert_eq!(changed_since(&before, &bindings), 1);
+        bindings[1].keys = [None, None];
+        let expected = 1 + usize::from(before[&bindings[1].id] != [None, None]);
+        assert_eq!(changed_since(&before, &bindings), expected);
+        // Back to what the mapper has: nothing to apply.
+        for b in &mut bindings {
+            b.keys = before[&b.id];
+        }
+        assert_eq!(changed_since(&before, &bindings), 0);
+        // Nothing went in yet: every binding with a key counts.
+        let with_key = bindings.iter().filter(|b| b.keys.iter().any(Option::is_some)).count();
+        assert_eq!(changed_since(&HashMap::new(), &bindings), with_key);
     }
 
     /// The pad mirror (origin `mirror`) only goes in with the action's pad pair
