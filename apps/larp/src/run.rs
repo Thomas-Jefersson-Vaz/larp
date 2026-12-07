@@ -180,6 +180,10 @@ pub fn run(
                 larp_game::prompts::use_bound_keys(
                     larp_hle::modules::gameinput::mouse::bound_keys(),
                 );
+                // A names Enter (its preferred key) with the native keyboard.
+                if larp_hle::input_gates::gates().kbm {
+                    larp_game::prompts::use_preferred_keys();
+                }
             }
             
             if let Some(b) = build {
