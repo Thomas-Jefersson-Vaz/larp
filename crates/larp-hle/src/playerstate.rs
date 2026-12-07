@@ -3,7 +3,8 @@
 //! the bytes of the 22 functions of the title whose fields it reads are
 //! checked at install). Read at each mapper update when the key table has a
 //! route by state (`crate::keymap::state_routes_wanted`: `state:armed` /
-//! `!state:armed` in column 15 (route)).
+//! `!state:armed` in column 15 (route)) or `LARP_PLAYER_STATE_PROBE=1`,
+//! which is only the change log.
 //!
 //! Why: on the pad, "interact" (`INPUT_INTERACT_LOCKON_VEH`, d-pad up) and
 //! "aim from the vehicle" (`INPUT_VEH_AIM`..., LB) are two buttons; on the
@@ -29,7 +30,9 @@
 //!   ragdoll.
 //!
 //! [`classify`] (pure) turns the raw numbers into bits; the mapper's tick
-//! (`crate::nativekbm`'s `tick_hook`) reads them once per update.
+//! (`crate::nativekbm`'s `tick_hook`) reads them once per update and logs
+//! a line at each change (state or weapon hashes), at most
+//! [`MAX_LINES_PER_SECOND`] a second (the next line counts what it skipped).
 //!
 //! The routes by state (proven in a test run: `armed` on at the weapon
 //! wheel's choice in the car, off when it is put away): [`bits`] gives
@@ -38,12 +41,15 @@
 //! prompt routes); unarmed, it interacts.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 /// The first 16 hex digits of build 1.0.2.1's BLAKE3 hash.
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
 const PREFERRED: usize = 0x1_4000_0000;
 
+/// `LARP_PLAYER_STATE_PROBE=1`: the change log.
+static ON: LazyLock<bool> =
+    LazyLock::new(|| larp_core::switch::on("LARP_PLAYER_STATE_PROBE"));
 /// The image, once checked (0: the state is not read).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
@@ -53,9 +59,11 @@ pub const WEAPON_UNARMED: u32 = 0xA271_9263;
 // The bits of [`classify`] (`crate::input_state`, where `crate::keymap`
 // reads them too).
 use crate::input_state::{
-    AIMING, ARMED, CLIMBING, DIVING, DRIVEBY, FALLING, HELD, IN_HAND, PLAY, RAGDOLL, SHOOTING, SWIMMING, UNDERWATER,
+    AIMING, ARMED, CLIMBING, DIVING, DRIVEBY, FALLING, HELD, IN_HAND, PLAY, RAGDOLL, SHOOTING, SWIMMING, UNDERWATER, bits_text,
 };
 
+/// At most this many change lines a second.
+pub const MAX_LINES_PER_SECOND: u32 = 10;
 
 // The title's globals (RVAs, build 1.0.2.1; the same as `crate::vehicle`).
 const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
@@ -227,18 +235,22 @@ pub(crate) fn active() -> bool {
     BASE.load(Ordering::Relaxed) != 0
 }
 
-/// Reads the state from now on when the key table routes a key by it, the
-/// image is build 1.0.2.1
+/// Reads the state from now on when the key table routes a key by it or
+/// `LARP_PLAYER_STATE_PROBE=1` (the log), the image is build 1.0.2.1
 /// (`blake3_hex`) and the code it relies on is that build's.
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     let routes = crate::keymap::state_routes_wanted();
-    if !routes {
+    if !*ON && !routes {
         return;
     }
-    let off = "the routes by state hold as unarmed (the right button interacts in the car)";
+    let off = if routes {
+        "the routes by state hold as unarmed (the right button interacts in the car)"
+    } else {
+        "LARP_PLAYER_STATE_PROBE ignored"
+    };
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
         tracing::warn!("player state: not build 1.0.2.1: the state is not read ({off})");
         return;
@@ -265,7 +277,9 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     BASE.store(base, Ordering::Release);
     tracing::info!(
         checked = CHECKS.len(),
-        "player state: read at each mapper update (the key table routes a key by it)"
+        routes,
+        log = *ON,
+        "player state: read at each mapper update (routes = the key table routes a key by it; log = LARP_PLAYER_STATE_PROBE=1: a line at each change, at most {MAX_LINES_PER_SECOND} a second)"
     );
 }
 
@@ -643,18 +657,122 @@ unsafe fn read_raw(base: usize) -> Raw {
 }
 
 // ---------------------------------------------------------------------------
-// The tick.
+// The tick and the log.
 // ---------------------------------------------------------------------------
 
+/// What a change line is about: the bits and the weapon hashes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Snapshot {
+    bits: u32,
+    sel: u32,
+    held: u32,
+    hand: [u32; 2],
+}
+
+impl Snapshot {
+    fn of(r: &Raw) -> Snapshot {
+        Snapshot {
+            bits: classify(r),
+            sel: r.sel_hash,
+            held: r.held_hash,
+            hand: r.hand,
+        }
+    }
+}
+
+/// The change log's limit: lines in the current second.
+#[derive(Default)]
+struct Limiter {
+    window: u64,
+    lines: u32,
+}
+
+impl Limiter {
+    /// A line may go now (`now_ms`); counts it.
+    fn allow(&mut self, now_ms: u64) -> bool {
+        let window = now_ms / 1000;
+        if window != self.window {
+            self.window = window;
+            self.lines = 0;
+        }
+        if self.lines >= MAX_LINES_PER_SECOND {
+            return false;
+        }
+        self.lines += 1;
+        true
+    }
+}
+
+/// The last state seen and logged, and the changes seen since the last line.
+#[derive(Default)]
+struct Tracker {
+    seen: Option<Snapshot>,
+    logged: Option<Snapshot>,
+    changes: u64,
+    limiter: Limiter,
+}
+
+impl Tracker {
+    /// The state read now: `Some(changes not logged)` when a line goes now.
+    /// A state held back by the limit goes at the first update the limit
+    /// allows, if it is still not the one logged last.
+    fn step(&mut self, now: Snapshot, now_ms: u64) -> Option<u64> {
+        if self.seen != Some(now) {
+            self.seen = Some(now);
+            self.changes += 1;
+        }
+        if self.logged == Some(now) || !self.limiter.allow(now_ms) {
+            return None;
+        }
+        self.logged = Some(now);
+        Some(std::mem::take(&mut self.changes).saturating_sub(1))
+    }
+}
+
+static TRACKER: LazyLock<Mutex<Tracker>> = LazyLock::new(|| Mutex::new(Tracker::default()));
+
+fn hash_text(hash: u32) -> String {
+    match hash {
+        0 => "-".to_owned(),
+        WEAPON_UNARMED => "UNARMED".to_owned(),
+        h => format!("{h:#010x}"),
+    }
+}
+
 /// Once per mapper update (`crate::nativekbm`'s tick): reads the state,
-/// keeps its bits.
+/// keeps its bits, logs a change.
 pub(crate) fn tick() {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 {
         return;
     }
-    // SAFETY: `BASE` is set only for build 1.0.2.1 (checked at install).
-    crate::input_state::set_player_bits(classify(&unsafe { read_raw(base) }));
+    let raw = unsafe { read_raw(base) };
+    let now = Snapshot::of(&raw);
+    crate::input_state::set_player_bits(now.bits);
+    if !*ON {
+        return;
+    }
+    let Some(skipped) = TRACKER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .step(now, now_ms())
+    else {
+        return;
+    };
+    tracing::info!(
+        state = %bits_text(now.bits),
+        sel = %hash_text(now.sel),
+        held = %hash_text(now.held),
+        hand0 = %hash_text(now.hand[0]),
+        hand1 = %hash_text(now.hand[1]),
+        sel_obj = format_args!("{:#x}", raw.sel_obj),
+        sel_info_351 = %raw.sel_info_351.map_or_else(|| "-".to_owned(), |b| format!("{b:#04x}")),
+        free_aim = %raw.free_aim.map_or_else(|| "-".to_owned(), |b| format!("{b:#04x}")),
+        skipped_changes = skipped,
+        refused_reads = REFUSED.load(Ordering::Relaxed),
+        frame = larp_gpu::frame::current(),
+        "player state: changed (sel = weapon chosen [c19+0x88], held = [c19+0x90], hand0/1 = what each hand holds [c4b+0x1410])"
+    );
 }
 
 #[cfg(test)]
@@ -881,9 +999,43 @@ mod tests {
 
     #[test]
     fn bits_text_names_them() {
-        use crate::input_state::bits_text;
         assert_eq!(bits_text(0), "-");
         assert_eq!(bits_text(PLAY | ARMED | DRIVEBY), "play|armed|driveby");
+    }
+
+    /// A line per change, none for the same state, at most
+    /// `MAX_LINES_PER_SECOND` a second; what the limit held back goes in the
+    /// next second with the count of the changes it skipped.
+    #[test]
+    fn a_line_per_change_within_the_limit() {
+        let snap = |bits| Snapshot {
+            bits,
+            ..Snapshot::default()
+        };
+        let mut t = Tracker::default();
+        assert_eq!(t.step(snap(PLAY), 1_000), Some(0));
+        assert_eq!(t.step(snap(PLAY), 1_010), None);
+        let lines = (0..30u32)
+            .filter(|i| {
+                t.step(snap(PLAY | (i % 2 + 1) << 1), 1_020 + u64::from(*i))
+                    .is_some()
+            })
+            .count();
+        assert_eq!(lines, MAX_LINES_PER_SECOND as usize - 1);
+        // The held-back state goes at the next second, with what it skipped.
+        let skipped = t.step(snap(PLAY | ARMED | HELD), 2_000);
+        assert!(skipped.is_some_and(|n| n > 0));
+        assert_eq!(t.step(snap(PLAY | ARMED | HELD), 2_001), None);
+    }
+
+    /// At most `MAX_LINES_PER_SECOND` lines a second, a new second starts
+    /// afresh.
+    #[test]
+    fn the_limit_is_ten_a_second() {
+        let mut l = Limiter::default();
+        let allowed = (0..50).filter(|i| l.allow(5_000 + i)).count();
+        assert_eq!(allowed, MAX_LINES_PER_SECOND as usize);
+        assert!(l.allow(6_000));
     }
 
     /// A fake title object: 16-byte aligned, as the title's.

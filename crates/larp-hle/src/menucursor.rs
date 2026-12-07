@@ -1,6 +1,17 @@
 //! The title's mouse and cursor input sources (build 1.0.2.1; RVAs from the
-//! preferred base `0x140000000`). Off by default:
+//! preferred base `0x140000000`). Two switches, both off by default:
 //!
+//! - `LARP_CURSOR_PROBE=1` (measurement, log only): a detour on
+//!   `0x52399b0`, the function that gives the value of one keyboard/mouse
+//!   source of the input mapper (`this` in `rcx`, unused; the source id in
+//!   `edx`; `r8` points at the source's edge flags, set to 0 first; the value
+//!   in `xmm0`). Ids below `0x1000` are keys (a double buffer at
+//!   `0x9ab17e8`, current half `[0x9ab1ae8]`); `MOUSE_*` `0x1000..0x100b` and
+//!   `CURSOR_X/Y/ACCEPT/VALID` `0x2000..0x2003` go on (`jmp 0x5239a60` at
+//!   `0x5239a2e`) to the routine below. Every call is counted by id; the
+//!   first few of each id and a summary every ~5 s are logged, with the
+//!   frame number and the cursor scale `[0x14a9e8890]`/`[0x14a9e8894]`. The
+//!   title's own function runs and its value is returned unchanged.
 //! - `LARP_MENU_CURSOR=1` ("path A"): `0x5239a60`, which on this console
 //!   build answers every mouse/cursor source with a constant, is replaced by
 //!   [`mouse_source_value`]. While the mouse is let go (not captured for the
@@ -34,7 +45,7 @@
 //!   pixels. So the cursor source is a pixel position and the value the title
 //!   reads is that position over the size: 0..1 across the screen. We give
 //!   the client-area share directly (the same thing when the picture fills
-//!   the client area).
+//!   the client area); the probe logs the scale and the size it implies.
 //! - The edge bits, from the key path (`0x52399d7..0x5239a11`): bit `0x4`
 //!   when the source changed between the two halves and is down now (just
 //!   pressed), bit `0x8` when it changed and was down before (just let go);
@@ -117,6 +128,8 @@ const CURSOR_TABLE_OFFSETS: [i32; 4] = [
 /// The cursor's scale (one over the width / height), written by `0x1f77f70`.
 const CURSOR_SCALE_X: usize = 0x0a9e_8890;
 const CURSOR_SCALE_Y: usize = 0x0a9e_8894;
+/// Which half of the key double buffer is current (0 or 1).
+const KEY_BUFFER_HALF: usize = 0x09ab_1ae8;
 
 use crate::input_state::{self, BUTTON_LEFT, BUTTON_RIGHT, Kept};
 
@@ -135,10 +148,20 @@ const JUST_RELEASED: u8 = 0x8;
 const EDGE_BITS: u8 = JUST_PRESSED | JUST_RELEASED;
 
 
+/// Counters: keys 0..0xff, then `MOUSE_*`, `CURSOR_*`, then everything else.
+const KEY_SLOTS: usize = 0x100;
+const MOUSE_SLOT: usize = KEY_SLOTS;
+const CURSOR_SLOT: usize = MOUSE_SLOT + 12;
+const OTHER_SLOT: usize = CURSOR_SLOT + 4;
+const SLOTS: usize = OTHER_SLOT + 1;
+/// Lines logged for the first calls of each mouse/cursor id, and of each other id.
+const FIRST_MOUSE_LINES: u64 = 4;
+const FIRST_OTHER_LINES: u64 = 1;
 const SUMMARY_EVERY_US: u64 = 5_000_000;
 /// The title counts as reading the cursor while it did this recently.
 const CURSOR_READ_FRESH_US: u64 = 300_000;
 
+static PROBE_ON: LazyLock<bool> = LazyLock::new(|| larp_core::switch::on("LARP_CURSOR_PROBE"));
 static MENU_ON: LazyLock<bool> = LazyLock::new(|| larp_core::switch::on("LARP_MENU_CURSOR"));
 /// `LARP_MENU_CURSOR_DRAW`: the layer draws an arrow of its own over the
 /// picture (`larp_gpu::overlay`) where the mouse is, while it is let go and
@@ -151,8 +174,14 @@ static WANT_FREE: AtomicBool = AtomicBool::new(false);
 
 /// The image, once a hook of this module is in (0: none).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The probe's way to the title's `SOURCE_VALUE` (the detour's copy).
+static ORIGINAL_SOURCE_VALUE: AtomicUsize = AtomicUsize::new(0);
 /// The replacement of `MOUSE_VALUE` is in.
 static MENU_LIVE: AtomicBool = AtomicBool::new(false);
+
+static TOTAL: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+static WINDOW: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+static NEXT_PROBE_SUMMARY_US: AtomicU64 = AtomicU64::new(0);
 
 static FRAMES: Mutex<ButtonFrames> = Mutex::new(ButtonFrames {
     frame: u64::MAX,
@@ -218,6 +247,24 @@ fn scale() -> (f32, f32) {
     )
 }
 
+/// The size a scale stands for (one over it), or 0 when it says nothing.
+fn size_of_scale(s: f32) -> f32 {
+    if s.is_finite() && s > 0.0 {
+        1.0 / s
+    } else {
+        0.0
+    }
+}
+
+fn slot(source: u32) -> usize {
+    match source {
+        0..0x100 => source as usize,
+        0x1000..=MOUSE_LAST => MOUSE_SLOT + (source - 0x1000) as usize,
+        CURSOR_X..=CURSOR_VALID => CURSOR_SLOT + (source - CURSOR_X) as usize,
+        _ => OTHER_SLOT,
+    }
+}
+
 fn source_name(source: u32) -> Option<&'static str> {
     const MOUSE: [&str; 12] = [
         "MOUSE_LEFT",
@@ -239,6 +286,124 @@ fn source_name(source: u32) -> Option<&'static str> {
         CURSOR_X..=CURSOR_VALID => Some(CURSOR[(source - CURSOR_X) as usize]),
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// LARP_CURSOR_PROBE: the detour on the mapper's source function.
+// ---------------------------------------------------------------------------
+
+type SourceValueFn = unsafe extern "C" fn(u64, u32, *mut u32) -> f32;
+
+/// In place of `SOURCE_VALUE`: the title's function, counted.
+unsafe extern "C" fn probe_source_value(this: u64, source: u32, flags: *mut u32) -> f32 {
+    let original = ORIGINAL_SOURCE_VALUE.load(Ordering::Acquire);
+    // SAFETY: the detour stored the copy before the hook could be reached;
+    // the arguments are the title's own.
+    let value =
+        unsafe { std::mem::transmute::<usize, SourceValueFn>(original)(this, source, flags) };
+    // SAFETY: the title's flags pointer, which its function just wrote.
+    let flags_now = if flags.is_null() {
+        0
+    } else {
+        unsafe { flags.read() }
+    };
+    note_source(this, source, value, flags_now);
+    value
+}
+
+fn note_source(this: u64, source: u32, value: f32, flags: u32) {
+    let at = slot(source);
+    WINDOW[at].fetch_add(1, Ordering::Relaxed);
+    let seen = TOTAL[at].fetch_add(1, Ordering::Relaxed);
+    let mouse_or_cursor = matches!(at, MOUSE_SLOT..OTHER_SLOT);
+    let first_lines = if mouse_or_cursor {
+        FIRST_MOUSE_LINES
+    } else {
+        FIRST_OTHER_LINES
+    };
+    if seen < first_lines {
+        let (sx, sy) = scale();
+        tracing::info!(
+            source = format_args!("{source:#x}"),
+            name = source_name(source).unwrap_or(if source < 0x1000 { "key" } else { "other" }),
+            call = seen + 1,
+            value,
+            flags = format_args!("{flags:#x}"),
+            this = format_args!("{this:#x}"),
+            frame = larp_gpu::frame::current(),
+            scale_x = sx,
+            scale_y = sy,
+            "cursor probe: source read"
+        );
+    }
+    let now = now_us();
+    let next = NEXT_PROBE_SUMMARY_US.load(Ordering::Relaxed);
+    if next == 0 {
+        let _ = NEXT_PROBE_SUMMARY_US.compare_exchange(
+            0,
+            now + SUMMARY_EVERY_US,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    } else if now >= next
+        && NEXT_PROBE_SUMMARY_US
+            .compare_exchange(
+                next,
+                now + SUMMARY_EVERY_US,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        probe_summary();
+    }
+}
+
+fn probe_summary() {
+    let counts: Vec<u64> = WINDOW
+        .iter()
+        .map(|c| c.swap(0, Ordering::Relaxed))
+        .collect();
+    let keys = &counts[..KEY_SLOTS];
+    let key_reads: u64 = keys.iter().sum();
+    let key_ids = keys.iter().filter(|&&c| c != 0).count();
+    let mut mouse = String::new();
+    for (i, &c) in counts[MOUSE_SLOT..OTHER_SLOT].iter().enumerate() {
+        if c != 0 {
+            let id = if i < 12 {
+                0x1000 + i as u32
+            } else {
+                CURSOR_X + (i - 12) as u32
+            };
+            if !mouse.is_empty() {
+                mouse.push(' ');
+            }
+            mouse.push_str(&format!("{}={c}", source_name(id).unwrap_or("?")));
+        }
+    }
+    if mouse.is_empty() {
+        mouse.push_str("none");
+    }
+    let (sx, sy) = scale();
+    let [nx, ny] = input_state::cursor_norm();
+    tracing::info!(
+        frame = larp_gpu::frame::current(),
+        key_reads,
+        key_ids,
+        mouse_cursor_reads = %mouse,
+        other_reads = counts[OTHER_SLOT],
+        scale_x = sx,
+        scale_y = sy,
+        size_w = size_of_scale(sx),
+        size_h = size_of_scale(sy),
+        key_half = read_u32(KEY_BUFFER_HALF),
+        menu_cursor = MENU_LIVE.load(Ordering::Relaxed),
+        mouse_captured = crate::modules::gameinput::mouse::mouse_captured(),
+        map_open = crate::mapmouse::is_map_active(),
+        windows_cursor_x = nx,
+        windows_cursor_y = ny,
+        "cursor probe: reads in the last ~5 s"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -613,8 +778,8 @@ pub(crate) fn on_message(message: u32, lparam: isize) -> bool {
 // Install.
 // ---------------------------------------------------------------------------
 
-/// Places the hook asked for (`LARP_MENU_CURSOR=1`) when the image is build
-/// 1.0.2.1.
+/// Places the hooks asked for (`LARP_CURSOR_PROBE=1`, `LARP_MENU_CURSOR=1`)
+/// when the image is build 1.0.2.1.
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet. The bytes
@@ -624,12 +789,12 @@ pub unsafe fn install(base: usize) {
     // The drawn arrow (`LARP_MENU_CURSOR_DRAW`) shows only while a module
     // keeps the window's mouse ([`overlay_pointer`]).
     register_pointer();
-    let menu = *MENU_ON;
-    if !menu {
+    let (probe, menu) = (*PROBE_ON, *MENU_ON);
+    if !probe && !menu {
         return;
     }
     let size = image_size(base);
-    if [CURSOR_SCALE_X, CURSOR_SCALE_Y]
+    if [CURSOR_SCALE_X, CURSOR_SCALE_Y, KEY_BUFFER_HALF]
         .iter()
         .any(|&rva| rva + 4 > size)
         || !bytes_match(base, SOURCE_VALUE, &SOURCE_VALUE_PROLOGUE)
@@ -637,7 +802,7 @@ pub unsafe fn install(base: usize) {
     {
         tracing::warn!(
             at = format_args!("{:#x}", PREFERRED + SOURCE_VALUE),
-            "cursor: not build 1.0.2.1's input source function: no menu cursor"
+            "cursor: not build 1.0.2.1's input source function: no cursor probe, no menu cursor"
         );
         return;
     }
@@ -678,6 +843,32 @@ pub unsafe fn install(base: usize) {
             }
         }
     }
+
+    if probe {
+        // SAFETY: the caller's promise; the prologue is whole instructions
+        // without branches or RIP-relative operands, and no branch of the
+        // function lands inside it.
+        match unsafe {
+            larp_loader::detour(
+                base + SOURCE_VALUE,
+                &SOURCE_VALUE_PROLOGUE,
+                &[],
+                probe_source_value as *const () as usize,
+                &ORIGINAL_SOURCE_VALUE,
+            )
+        } {
+            Ok(()) => {
+                let (sx, sy) = scale();
+                tracing::info!(
+                    at = format_args!("{:#x}", PREFERRED + SOURCE_VALUE),
+                    scale_x = sx,
+                    scale_y = sy,
+                    "cursor probe: counting the input mapper's source reads (keys < 0x1000, MOUSE_* 0x1000.., CURSOR_* 0x2000..)"
+                );
+            }
+            Err(e) => tracing::warn!(error = %e, "cursor probe: hook not placed"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -708,6 +899,16 @@ mod tests {
             (0.0, JUST_RELEASED)
         );
         assert_eq!(button_value(BUTTON_RIGHT, 0, BUTTON_LEFT), (0.0, 0));
+    }
+
+    #[test]
+    fn sources_get_their_own_counter() {
+        assert_eq!(slot(0x41), 0x41);
+        assert_eq!(slot(MOUSE_LEFT), MOUSE_SLOT);
+        assert_eq!(slot(MOUSE_LAST), MOUSE_SLOT + 11);
+        assert_eq!(slot(CURSOR_VALID), CURSOR_SLOT + 3);
+        assert_eq!(slot(0x3000), OTHER_SLOT);
+        assert_eq!(source_name(CURSOR_ACCEPT), Some("CURSOR_ACCEPT"));
     }
 
     #[test]

@@ -304,8 +304,8 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
     // The player's state for the key table's routes by state (only when the
-    // table has one, with `LARP_NATIVE_KEYMAP=1`); off by default; build
-    // 1.0.2.1 only.
+    // table has one, with `LARP_NATIVE_KEYMAP=1`), or its change log
+    // (`LARP_PLAYER_STATE_PROBE=1`); off by default; build 1.0.2.1 only.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::playerstate::install(&hash, image.base()) };
     let late = LateDlls {

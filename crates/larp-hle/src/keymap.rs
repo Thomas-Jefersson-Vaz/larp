@@ -498,7 +498,8 @@ pub(crate) fn prompt_routes_wanted() -> bool {
 }
 
 /// Some binding of the table has a route by the player's state
-/// (`crate::playerstate` then reads the state at each mapper update).
+/// (`crate::playerstate` then reads the state at each mapper update even
+/// without `LARP_PLAYER_STATE_PROBE=1`, which is only its log).
 pub(crate) fn state_routes_wanted() -> bool {
     requested() && table().bindings.iter().any(|b| b.route.as_ref().is_some_and(|r| r.state.is_some()))
 }

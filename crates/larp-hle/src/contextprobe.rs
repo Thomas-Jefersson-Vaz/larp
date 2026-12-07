@@ -1,8 +1,12 @@
-//! The title's input contexts (build 1.0.2.1; RVAs from the preferred base
-//! `0x140000000`): a detour on the function that asks for an input context
-//! calls the title's function with the title's arguments and returns its
-//! value unchanged; the hashes are named from the contexts of the title's
-//! control data, embedded below.
+//! Input-context probe (build 1.0.2.1; RVAs from the preferred base
+//! `0x140000000`). Measurement only, off by default: `LARP_CONTEXT_PROBE=1`
+//! puts a log-only detour on the two functions
+//! that ask for
+//! and switch the input context. Each detour calls the title's function with
+//! the title's arguments, returns its value unchanged and logs the context
+//! hash, its name (the contexts of the title's control data, embedded below), the
+//! frame number and the raw arguments, so the measurement can say whether the
+//! hash really is a context and what the other arguments are.
 //!
 //! Read from the 1.0.2.1 binary for this module:
 //! - `0x19cfa60(rcx = out, edx, r8d = hash, r9d, [rsp+0x28] = ptr)`: takes the
@@ -16,15 +20,29 @@
 //!   `edx` 0, `r9d` 2, a zero word; `0x2b1c750` passes `NoPlayerControl`
 //!   (`0x250a2665`, or `0xa1d3a97d`/`0xf3fce851`), `edx` 1, `r9d` 0. Nobody
 //!   reads `rax` after it.
+//! - `0x1baf210(ecx = hash, edx, r8d, r9d, [rsp+0x28] = qword)`: keeps the
+//!   last hash in `[0x1476cfb18]` and an `edx` beside it in `[0x1476cfb1c]`
+//!   (with `r8d` 0 and the same hash it only stores `edx` and returns);
+//!   compares the hash with `OnFoot` (`0xf5a638b9`), `InVehicle`
+//!   (`0x579ffac8`) and others; the 5th argument is tested against 0. Callers
+//!   such as `0x2637b00` pass `OnFoot` or `0x71c21326` with every other
+//!   argument 0. Its `rax` is returned as it was.
+//! - [I] (study): `0x19cfa60` asks for / looks up a context and `0x1baf210`
+//!   switches to one by hash. What this probe logs decides it.
 //!
 //! With `LARP_MENU_MAPPINGS=1` (`crate::menumappings`) the detour on
-//! `0x19cfa60` goes in and keeps the result of each
+//! `0x19cfa60` goes in even without the probe and keeps the result of each
 //! request of a context that allows the cursor actions ([`CURSOR_CONTEXTS`]);
 //! the mapper's update ([`poll_active_contexts`]) looks for it in the
 //! title's list of active contexts, so [`cursor_context_active`] says
 //! whether such a screen (pause menu, start screens) is on now: the mouse is
 //! let go by itself there and a left click is the menu's. Its lines are
 //! `menu context: ...` (always logged, a few per menu).
+//!
+//! Lines: the first [`FIRST_LINES`] calls of each distinct (function, hash),
+//! a line when a function's hash differs from its previous call (at most
+//! [`CHANGE_LINES_PER_WINDOW`] per summary window, the rest counted), and a
+//! summary every ~5 s with the calls per context.
 //!
 //! Hook pattern as `crate::menucursor` (the code bytes of build 1.0.2.1 are
 //! compared before anything is written; another build gets no hook and a log
@@ -33,6 +51,7 @@
 //! under the same licence.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
@@ -46,6 +65,13 @@ const REQUEST: usize = 0x019c_fa60;
 /// `push r15; push r14; push r12`: whole instructions, no branch or
 /// RIP-relative operand, no branch into them.
 const REQUEST_PROLOGUE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54];
+/// [I] switches the context by hash: `(hash, edx, r8d, r9d, qword)`.
+const SWITCH: usize = 0x01ba_f210;
+/// `push r15; push r14; push r13`: as above.
+const SWITCH_PROLOGUE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+/// The last hash `SWITCH` kept, and the `edx` kept with it.
+const SWITCH_CURRENT: usize = 0x076c_fb18;
+const SWITCH_CURRENT_ARG: usize = 0x076c_fb1c;
 
 /// `0x19cfa60..0x19cfacc`, the whole function up to its tail `jmp`.
 const REQUEST_CODE: [u8; 0x6c] = [
@@ -58,6 +84,13 @@ const REQUEST_CODE: [u8; 0x6c] = [
     0x5e, 0x41, 0x5c, 0x41, 0x5e, 0x41, 0x5f, 0xe9, 0xe4, 0xdf, 0x3c, 0x03,
 ];
 /// `0x1baf210..0x1baf259`, up to `cmp esi, 0xf5a638b9` (`OnFoot`).
+const SWITCH_CODE: [u8; 0x49] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0xe8,
+    0x02, 0x00, 0x00, 0x44, 0x89, 0xcb, 0x45, 0x89, 0xc7, 0x89, 0xd5, 0x89, 0xce, 0x45, 0x85, 0xc0,
+    0x75, 0x13, 0x39, 0x35, 0xe0, 0x08, 0xb2, 0x05, 0x75, 0x0b, 0x89, 0x2d, 0xdc, 0x08, 0xb2, 0x05,
+    0xe9, 0x39, 0x05, 0x00, 0x00, 0x48, 0x8b, 0x3d, 0xec, 0x7b, 0xfa, 0x08, 0x48, 0x8d, 0x4c, 0x24,
+    0x60, 0x48, 0x89, 0xfa, 0xe8, 0x97, 0xf1, 0x1d, 0xff,
+];
 /// The contexts of the title's control data with a
 /// resolved name (the hash is [`joaat`] of it).
 const CONTEXT_NAMES: [&str; 74] = [
@@ -199,7 +232,15 @@ const CONTEXT_HASHES: [u32; 452] = [
     0x5da5a7eb, 0x4f5979c8, 0xc09d15be,
 ];
 
+/// Lines for the first calls of each distinct (function, hash).
+const FIRST_LINES: u64 = 4;
+/// Distinct (function, hash) pairs that get their first lines; later ones are only counted.
+const MAX_PAIRS_LOGGED: usize = 512;
+/// "Hash changed" lines per summary window.
+const CHANGE_LINES_PER_WINDOW: u64 = 32;
 const SUMMARY_EVERY_US: u64 = 5_000_000;
+/// Contexts listed per function in a summary (most called first).
+const SUMMARY_TOP: usize = 24;
 
 // The immediates the study read at the call sites.
 const _: () = assert!(joaat("OnFoot") == 0xf5a6_38b9);
@@ -207,6 +248,8 @@ const _: () = assert!(joaat("InVehicle") == 0x579f_fac8);
 const _: () = assert!(joaat("InteractionLockOn") == 0xbf02_50a2);
 const _: () = assert!(joaat("NoPlayerControl") == 0x250a_2665);
 
+static PROBE_ON: LazyLock<bool> =
+    LazyLock::new(|| larp_core::switch::on("LARP_CONTEXT_PROBE"));
 
 /// The contexts whose actions include `INPUT_CURSOR_X`/`INPUT_CURSOR_ACCEPT`
 /// (the title's control data): `FrontendMenu`, `map`, `GameMenuMouse`,
@@ -1069,6 +1112,38 @@ static CONTEXTS: LazyLock<HashMap<u32, Option<&'static str>>> = LazyLock::new(||
 /// The image, once a hook is in (0: none).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_REQUEST: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_SWITCH: AtomicUsize = AtomicUsize::new(0);
+static NEXT_SUMMARY_US: AtomicU64 = AtomicU64::new(0);
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Hooked {
+    Request = 0,
+    Switch = 1,
+}
+
+#[derive(Default)]
+struct Counts {
+    total: u64,
+    window: u64,
+}
+
+#[derive(Default)]
+struct State {
+    counts: HashMap<(Hooked, u32), Counts>,
+    /// Each function's hash on its previous call.
+    last: [Option<u32>; 2],
+    changes_logged: u64,
+    changes_not_logged: u64,
+}
+
+/// A call that gets a line: its number for this (function, hash), and the
+/// function's previous hash when it differs (`Some(None)`: the first call).
+#[derive(Clone, Copy)]
+struct Why {
+    call: u64,
+    changed_from: Option<Option<u32>>,
+}
 
 fn now_us() -> u64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -1121,14 +1196,129 @@ pub(crate) fn context_label(hash: u32) -> String {
     label(hash)
 }
 
+/// Counts a call; says whether it gets a line.
+fn note(which: Hooked, hash: u32) -> Option<Why> {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let pairs = state.counts.len();
+    let known = state.counts.contains_key(&(which, hash));
+    let counts = state.counts.entry((which, hash)).or_default();
+    counts.total += 1;
+    counts.window += 1;
+    let call = counts.total;
+    let previous = std::mem::replace(&mut state.last[which as usize], Some(hash));
+    let changed_from = (previous != Some(hash)).then_some(previous);
+    if call <= FIRST_LINES && (known || pairs < MAX_PAIRS_LOGGED) {
+        return Some(Why { call, changed_from });
+    }
+    if changed_from.is_some() {
+        if state.changes_logged < CHANGE_LINES_PER_WINDOW {
+            state.changes_logged += 1;
+            return Some(Why { call, changed_from });
+        }
+        state.changes_not_logged += 1;
+    }
+    None
+}
+
+fn why_text(why: Why) -> String {
+    match why.changed_from {
+        None => format!("call {}", why.call),
+        Some(None) => format!("call {}, first call of this function", why.call),
+        Some(Some(from)) => format!("call {}, changed from {}", why.call, label(from)),
+    }
+}
+
+fn hex_or_null<T: std::fmt::LowerHex>(value: Option<T>) -> String {
+    value.map_or_else(|| "null".to_owned(), |v| format!("{v:#x}"))
+}
+
+fn maybe_summary() {
+    let now = now_us();
+    let next = NEXT_SUMMARY_US.load(Ordering::Relaxed);
+    if next == 0 {
+        let _ = NEXT_SUMMARY_US.compare_exchange(
+            0,
+            now + SUMMARY_EVERY_US,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        return;
+    }
+    if now < next
+        || NEXT_SUMMARY_US
+            .compare_exchange(
+                next,
+                now + SUMMARY_EVERY_US,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_err()
+    {
+        return;
+    }
+    let (request, request_calls, switch, switch_calls, not_logged) = {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut per: [Vec<(u32, u64)>; 2] = [Vec::new(), Vec::new()];
+        for (&(which, hash), counts) in state.counts.iter_mut() {
+            if counts.window != 0 {
+                per[which as usize].push((hash, counts.window));
+                counts.window = 0;
+            }
+        }
+        let not_logged = std::mem::take(&mut state.changes_not_logged);
+        state.changes_logged = 0;
+        let [mut request, mut switch] = per;
+        let request_calls = request.iter().map(|&(_, c)| c).sum::<u64>();
+        let switch_calls = switch.iter().map(|&(_, c)| c).sum::<u64>();
+        (
+            listing(&mut request),
+            request_calls,
+            listing(&mut switch),
+            switch_calls,
+            not_logged,
+        )
+    };
+    let current = read_u32(SWITCH_CURRENT);
+    tracing::info!(
+        frame = larp_gpu::frame::current(),
+        request_calls,
+        request = %request,
+        switch_calls,
+        switch = %switch,
+        switch_current = %label(current),
+        switch_current_edx = format_args!("{:#x}", read_u32(SWITCH_CURRENT_ARG)),
+        change_lines_dropped = not_logged,
+        "context probe: calls in the last ~5 s (19cfa60 = request, 1baf210 = switch)"
+    );
+}
+
+/// `name(hash)=count ...`, most called first.
+fn listing(counts: &mut [(u32, u64)]) -> String {
+    if counts.is_empty() {
+        return "none".to_owned();
+    }
+    counts.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut text = String::new();
+    for &(hash, count) in counts.iter().take(SUMMARY_TOP) {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        let _ = write!(text, "{}={count}", label(hash));
+    }
+    if counts.len() > SUMMARY_TOP {
+        let _ = write!(text, " +{} more", counts.len() - SUMMARY_TOP);
+    }
+    text
+}
+
 // ---------------------------------------------------------------------------
 // The detours.
 // ---------------------------------------------------------------------------
 
 type RequestFn = unsafe extern "C" fn(*mut u8, u32, u32, u32, *const u8) -> u64;
+type SwitchFn = unsafe extern "C" fn(u32, u32, u32, u32, u64) -> u64;
 
-/// In place of `REQUEST`: the title's function, then the cursor contexts
-/// and the contexts on note the request.
+/// In place of `REQUEST`: the title's function, logged.
 unsafe extern "C" fn probe_request(
     out: *mut u8,
     arg2: u32,
@@ -1136,6 +1326,8 @@ unsafe extern "C" fn probe_request(
     arg4: u32,
     arg5: *const u8,
 ) -> u64 {
+    // SAFETY: the title's function reads these two bytes itself (`mov al, [r12]`, `[r12 + 1]`).
+    let arg5_bytes = (!arg5.is_null()).then(|| unsafe { [arg5.read(), arg5.add(1).read()] });
     let original = ORIGINAL_REQUEST.load(Ordering::Acquire);
     // SAFETY: the detour stored the copy before the hook could be reached;
     // the arguments are the title's own.
@@ -1146,6 +1338,56 @@ unsafe extern "C" fn probe_request(
         track_request(hash, out);
     }
     note_any_request(hash, out);
+    if !*PROBE_ON {
+        return ret;
+    }
+    if let Some(why) = note(Hooked::Request, hash) {
+        // SAFETY: the callers' 4-byte result slot (read back by them).
+        let out_after = (!out.is_null()).then(|| unsafe { out.cast::<u32>().read_unaligned() });
+        tracing::info!(
+            hash = format_args!("{hash:#010x}"),
+            name = name_of(hash),
+            why = %why_text(why),
+            frame = larp_gpu::frame::current(),
+            out = format_args!("{:#x}", out as usize),
+            out_after = %hex_or_null(out_after),
+            arg2 = format_args!("{arg2:#x}"),
+            arg4 = format_args!("{arg4:#x}"),
+            arg5 = format_args!("{:#x}", arg5 as usize),
+            arg5_bytes = %hex_or_null(arg5_bytes.map(u16::from_le_bytes)),
+            ret = format_args!("{ret:#x}"),
+            "context probe: 19cfa60 (request) call"
+        );
+    }
+    maybe_summary();
+    ret
+}
+
+/// In place of `SWITCH`: the title's function, logged.
+unsafe extern "C" fn probe_switch(hash: u32, arg2: u32, arg3: u32, arg4: u32, arg5: u64) -> u64 {
+    let before = read_u32(SWITCH_CURRENT);
+    let original = ORIGINAL_SWITCH.load(Ordering::Acquire);
+    // SAFETY: as in `probe_request`.
+    let ret =
+        unsafe { std::mem::transmute::<usize, SwitchFn>(original)(hash, arg2, arg3, arg4, arg5) };
+    if let Some(why) = note(Hooked::Switch, hash) {
+        tracing::info!(
+            hash = format_args!("{hash:#010x}"),
+            name = name_of(hash),
+            why = %why_text(why),
+            frame = larp_gpu::frame::current(),
+            arg2 = format_args!("{arg2:#x}"),
+            arg3 = format_args!("{arg3:#x}"),
+            arg4 = format_args!("{arg4:#x}"),
+            arg5 = format_args!("{arg5:#x}"),
+            ret = format_args!("{ret:#x}"),
+            current_before = %label(before),
+            current_after = %label(read_u32(SWITCH_CURRENT)),
+            current_edx_after = format_args!("{:#x}", read_u32(SWITCH_CURRENT_ARG)),
+            "context probe: 1baf210 (switch) call"
+        );
+    }
+    maybe_summary();
     ret
 }
 
@@ -1153,8 +1395,8 @@ unsafe extern "C" fn probe_request(
 // Install.
 // ---------------------------------------------------------------------------
 
-/// Places the request detour when the menu mappings' hooks are asked for and
-/// the code is build 1.0.2.1's.
+/// Places the log-only detours when `LARP_CONTEXT_PROBE=1` and the code is
+/// build 1.0.2.1's.
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet. Each
@@ -1162,7 +1404,11 @@ unsafe extern "C" fn probe_request(
 /// build gets no hook.
 pub unsafe fn install(base: usize) {
     let track = crate::input_gates::gates().menumappings_hooks();
-    if !track {
+    if !*PROBE_ON && !track {
+        return;
+    }
+    if SWITCH_CURRENT_ARG + 4 > image_size(base) {
+        tracing::warn!("context probe: the image is too small for build 1.0.2.1: no hook");
         return;
     }
     // The title's own "is this request still on" (`0x41cb0b0`, `0x41cb140`)
@@ -1188,7 +1434,7 @@ pub unsafe fn install(base: usize) {
         );
     }
     BASE.store(base, Ordering::Release);
-    let hooks: [(&str, usize, &[u8], &[u8], usize, &AtomicUsize); 1] = [
+    let hooks: [(&str, usize, &[u8], &[u8], usize, &AtomicUsize); 2] = [
         (
             "19cfa60 (request)",
             REQUEST,
@@ -1197,8 +1443,20 @@ pub unsafe fn install(base: usize) {
             probe_request as *const () as usize,
             &ORIGINAL_REQUEST,
         ),
+        (
+            "1baf210 (switch)",
+            SWITCH,
+            &SWITCH_CODE,
+            &SWITCH_PROLOGUE,
+            probe_switch as *const () as usize,
+            &ORIGINAL_SWITCH,
+        ),
     ];
     for (what, rva, code, prologue, hook, original) in hooks {
+        // Without the probe only the request is needed (cursor contexts).
+        if !*PROBE_ON && rva != REQUEST {
+            continue;
+        }
         if !bytes_match(base, rva, code) {
             tracing::warn!(
                 at = format_args!("{:#x}", PREFERRED + rva),
@@ -1216,7 +1474,7 @@ pub unsafe fn install(base: usize) {
                 function = what,
                 contexts = CONTEXTS.len(),
                 named = CONTEXT_NAMES.len(),
-
+                logging = *PROBE_ON,
                 cursor_contexts = track,
                 "context probe: hook placed (the title's value is returned unchanged)"
             ),
