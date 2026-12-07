@@ -1476,6 +1476,10 @@ pub unsafe fn install(base: usize) {
     if !larp_game::prompts::native_requested() {
         return;
     }
+    if crate::input_gates::pad_only() {
+        tracing::info!("prompt icons: Input mode Gamepad (LARP_CONTROLS=pad): the prompts keep the title's icons");
+        return;
+    }
     let checks: [(&str, usize, &[u8]); 6] = [
         ("22d9860 (an item's combined icon)", COMBINED, &COMBINED_CODE),
         ("1b4e3d0 (an action's icons)", PAIR_ICONS, &PAIR_ICONS_CODE),
