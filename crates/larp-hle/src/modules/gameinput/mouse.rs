@@ -2676,8 +2676,16 @@ fn stronger(key: f32, mouse: f32) -> f32 {
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
+    // N5 (`crate::keymap`, `LARP_NATIVE_KEYMAP=1`): once the keys reach the
+    // title's mapper by action, the virtual pad presses nothing for the
+    // keyboard (no action twice); `LARP_LEGACY_PAD_KEYS=1` keeps the binds.
+    // The mouse buttons and the wheel stay here unless the engine's device
+    // sends them itself (`LARP_NATIVE_KBM_MOUSE=1`).
+    let native_keys = crate::keymap::pad_keys_off();
+    let native_mouse = native_keys && crate::input_state::delivers_mouse();
+    let pad_keys: &[KeyState] = if native_keys { &[] } else { keys };
     let on = |vk: u8| -> f32 {
-        if key_held(keys, vk) {
+        if key_held(pad_keys, vk) {
             1.0
         } else {
             0.0
@@ -2691,7 +2699,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
-    let mb = if captured {
+    let mb = if captured && !native_mouse {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
@@ -2706,7 +2714,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
     let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
-    let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
+    // With the native mouse (the mapper gets MOUSE_X/Y) the virtual-pad mouse paths stay off.
+    let flight_mouse = flying && captured && !map_open && !native_mouse && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
     // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
     // under `LARP_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
@@ -2719,7 +2728,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         && !key_held(keys, 0x09); // don't collide with Alt+Tab
     // Puzzle drag (`left_stick_drag` / `right_stick_drag`): while held the
     // mouse places that stick, and it stays where the mouse leaves it.
-    let drag_ok = captured && !map_open;
+    let drag_ok = captured && !map_open && !native_mouse;
     let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
     let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
     // The mouse is on a stick now, not the direct camera.
@@ -2731,12 +2740,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
     let mut buttons = if flying {
-        eval_flight_buttons(&cfg, keys, mb, direct_active)
+        eval_flight_buttons(&cfg, pad_keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        eval_buttons(&cfg, pad_keys, mb, driving, cinematic, direct_active)
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let wheel = if native_mouse { 0 } else { wheel };
     if wheel > 0 {
         buttons |= LEFT;
     } else if wheel < 0 {
@@ -2748,7 +2758,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // is not itself bound to a mouse button, so rebinding a trigger frees
     // the mouse button it used to own.
     let bound_trigger = |vk: u8, hard_bit: u32| -> f32 {
-        if bound_vk_held(keys, mb, vk) {
+        if bound_vk_held(pad_keys, mb, vk) {
             1.0
         } else if !is_mouse_vk(vk) && mb & hard_bit != 0 {
             1.0
@@ -2763,7 +2773,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     if driving {
         apply_driving_overrides(
             &cfg,
-            keys,
+            pad_keys,
             mb,
             wheel_open,
             cinematic,

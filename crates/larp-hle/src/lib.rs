@@ -44,6 +44,7 @@ pub mod nativekbm;
 pub mod mapmouse;
 pub mod memcheck;
 pub mod settings;
+pub mod menumappings;
 pub mod inputrules;
 pub mod vehicle;
 pub mod actionnames;

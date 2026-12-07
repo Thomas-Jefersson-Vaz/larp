@@ -258,6 +258,11 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
 
+    // The key table's mappings in the title's control data
+    // (`LARP_NATIVE_KEYMAP=1`; off by default; build 1.0.2.1 only), before
+    // the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::menumappings::install(image.base()) };
     // The engine's keyboard+mouse device attached to the input mapper
     // (`LARP_NATIVE_KBM=1`; off by default; build 1.0.2.1 only), before the
     // title runs.

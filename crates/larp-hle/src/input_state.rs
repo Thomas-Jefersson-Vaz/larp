@@ -1,6 +1,11 @@
 //! The state the native input modules share: each module writes its own here
 //! and reads the others' here, so no module reads another's internals.
 //!
+//! The modules then depend on each other one way only (`crate::keymap` <
+//! `crate::menumappings`), and
+//! the actions that would close a loop are called by the mapper's tick
+//! (`crate::nativekbm`), in the order the title's update needs them.
+//!
 //! - The device (`crate::nativekbm`): attached to the mapper, its update
 //!   ours, the tick placed.
 //! - The window's mouse (written on the window's thread by [`note_message`]):
@@ -32,6 +37,12 @@ pub(crate) fn keyboard_attached() -> bool {
 
 pub(crate) fn set_keyboard_attached(on: bool) {
     ATTACHED.store(on, Ordering::Release);
+}
+
+/// The device delivers the mouse to the mapper itself
+/// (`LARP_NATIVE_KBM_MOUSE`, attached).
+pub(crate) fn delivers_mouse() -> bool {
+    UPDATE_OURS.load(Ordering::Relaxed) && ATTACHED.load(Ordering::Relaxed)
 }
 
 /// The device's update is ours from now on.
@@ -133,7 +144,8 @@ pub(crate) fn cursor_norm() -> [f32; 2] {
     ]
 }
 
-/// The mouse as the mapper gets it (`crate::nativekbm`'s update).
+/// The mouse as the mapper gets it (`crate::nativekbm`'s update,
+/// `crate::menumappings`' events).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MouseNow {
     /// The Windows cursor over the client area, as a share of it.

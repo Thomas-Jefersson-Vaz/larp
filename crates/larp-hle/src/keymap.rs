@@ -1,6 +1,8 @@
-//! The keyboard (and mouse buttons) by ACTION, as on the default PC layout
-//! (build 1.0.2.1): the default key table, read here, and its conflict rule.
-//! Nothing here calls the title.
+//! The keyboard (and mouse buttons) by ACTION in the title's own input
+//! mapper, as on the default PC layout
+//! (build 1.0.2.1). Off by default: `LARP_NATIVE_KEYMAP=1`, with the engine's
+//! keyboard+mouse device attached to the mapper (`LARP_NATIVE_KBM=1`,
+//! `crate::nativekbm`).
 //!
 //! - The default table is data: `keymap_default.tsv` (made from the title's control data and the
 //!   default PC QWERTY layout (common PC conventions for third-person action games)): per binding a group (the context it shows under),
@@ -10,15 +12,42 @@
 //!   choice, `pcref`, `stick`, `role` = the key of the named actions on the
 //!   same pad button in the same group, `-` none), the pad source and the
 //!   contexts the action is on in.
+//! - The user's file (`keymappings.xml`, `LARP_KEYMAP_FILE`) holds only the
+//!   bindings that differ, in the default PC layout's `KeyMappings` layout (`<CustomMappings>
+//!   <Actions><Item key="INPUT_SPRINT"><Item><Item>KEY_RSHIFT</Item></Item>
+//!   <Item /></Item></Actions></CustomMappings>`: per action, two slots).
+//! - Each binding slot is a named source of ours (`larp_kn_<id>_<slot>` ->
+//!   `{key, INVALID_SOURCE}`) compiled as a source (`larp_ks_<id>_<slot>`),
+//!   and a mapping `{action, sequence, source}` in our set `larp_keys`, put
+//!   in after each compile of the title's control data by
+//!   `crate::menumappings` (the mechanism of the `INPUT_CURSOR_*`). The
+//!   sequence is the one(s) the title's own pad mapping of the action uses
+//!   (hold, double press...). A stick direction gets the flags that make the
+//!   key give what the stick gives that way with the pad mapping active now
+//!   (the title's invert/southpaw sets; the engine's sticks are +1 right and
+//!   down: `FRONTEND_NAV_DOWN` is the positive half of `PAD_LY`).
 //! - The context is not written anywhere: the engine only lets an action be
 //!   on where its context allows it (`E` can be `INPUT_INTERACT_LOCKON_ROB`
 //!   locked on a person and the horn in a car). One exception, asked by the
 //!   user: Esc. In menus it goes back one screen (`INPUT_FRONTEND_CANCEL`,
 //!   `INPUT_GAME_MENU_CANCEL`), in the game it opens the pause
 //!   (`INPUT_FRONTEND_PAUSE`, which the pause menu also takes as "close
-//!   all"). So the pause bindings of `KEY_ESCAPE` get the unused key 0xE8.
+//!   all"). So the pause bindings of `KEY_ESCAPE` get the unused key 0xE8,
+//!   and `crate::nativekbm` sends Esc as 0xE8: Esc is the pause; a screen's
+//!   back by Esc comes with the title's contexts.
+//! - A slot without a key (or a mouse key without the device's mouse,
+//!   `LARP_NATIVE_KBM_MOUSE=1`) gets no mapping (a binding on
+//!   `INVALID_SOURCE` is never updated and kept a stale "live" state); a
+//!   rebind needs no layout switch, only a compile (`apply`).
+//!
+//! N5: once the keys reach the title's mapper (the device attached, our
+//! mappings in), the virtual pad stops pressing anything for the keyboard
+//! (`gameinput::mouse::mnk_pad`); it stays for the player's identity and the
+//! physical pad. `LARP_LEGACY_PAD_KEYS=1` keeps the old binds (emergency).
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use crate::namehash::joaat;
@@ -30,6 +59,7 @@ pub(crate) const KEY_ESCAPE: u32 = 0x1b;
 /// The key Esc is sent as outside the menus (VK 0xE8 is unassigned).
 pub(crate) const KEY_ESC_GAME: u32 = 0xe8;
 const INVALID_SOURCE: u32 = 0xf000;
+const SEQ_DIRECT: u32 = 0x96d0_4da8;
 const MOUSE_FIRST: u32 = 0x1000;
 const MOUSE_END: u32 = 0x100a;
 /// The pause actions: Esc there is "only outside the menus".
@@ -44,6 +74,17 @@ pub enum Dir {
     Down,
     Left,
     Right,
+}
+
+impl Dir {
+    /// The stick's value that way: the engine's sticks are +1 right and down.
+    fn stick_value(self) -> i32 {
+        match self {
+            Dir::Right | Dir::Down => 1,
+            Dir::Left | Dir::Up => -1,
+            Dir::Button => 1,
+        }
+    }
 }
 
 /// One binding: an action (or a direction of an axis action) and two keys.
@@ -96,7 +137,7 @@ pub struct Binding {
     /// (13th column).
     /// Display order: `prompt_name`, the `INPUT_*` name, then this.
     pub label: String,
-    /// The table's keys and the keys in use.
+    /// The table's keys and the keys in use (after the user's file).
     pub defaults: [Option<u32>; 2],
     pub keys: [Option<u32>; 2],
 }
@@ -112,9 +153,61 @@ pub struct Conflict {
 
 struct Table {
     bindings: Vec<Binding>,
+    by_id: HashMap<String, usize>,
+    /// The bindings whose mappings went into the resolver (only grows).
+    mapped: Vec<bool>,
+    path: Option<PathBuf>,
 }
 
+/// `LARP_NATIVE_KEYMAP=1` with `LARP_NATIVE_KBM=1` (the keys reach the
+/// mapper by the engine's keyboard device; `crate::input_gates` warns).
+static ON: LazyLock<bool> = LazyLock::new(|| crate::input_gates::gates().keymap);
+static LEGACY: LazyLock<bool> =
+    LazyLock::new(|| larp_core::switch::on("LARP_LEGACY_PAD_KEYS"));
 static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| Mutex::new(load()));
+/// Our mappings went into a resolver at least once.
+static INJECTED: AtomicBool = AtomicBool::new(false);
+static PAD_KEYS_OFF_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// `LARP_NATIVE_KEYMAP=1` (with `LARP_NATIVE_KBM=1`).
+pub fn requested() -> bool {
+    *ON
+}
+
+/// `LARP_LEGACY_PAD_KEYS=1`: the virtual pad keeps its keyboard binds.
+pub fn legacy_pad_keys() -> bool {
+    *LEGACY
+}
+
+/// The keys go to the title's mapper by action now (device attached, our
+/// mappings in).
+pub(crate) fn live() -> bool {
+    *ON && INJECTED.load(Ordering::Relaxed) && crate::input_state::keyboard_attached()
+}
+
+/// N5: the virtual pad presses nothing for the keyboard (logged once when
+/// it starts).
+pub(crate) fn pad_keys_off() -> bool {
+    let off = crate::input_gates::pad_keys_off(
+        *ON,
+        INJECTED.load(Ordering::Relaxed),
+        crate::input_state::keyboard_attached(),
+        *LEGACY,
+    );
+    if off && !PAD_KEYS_OFF_LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            frame = larp_gpu::frame::current(),
+            mouse_buttons_native = crate::input_state::delivers_mouse(),
+            "keymap: the virtual pad's keyboard binds are off from now on: every key reaches the title's mapper by action only (LARP_LEGACY_PAD_KEYS=1 brings the old binds back)"
+        );
+    }
+    off
+}
+
+pub(crate) fn note_injected() {
+    INJECTED.store(true, Ordering::Relaxed);
+}
+
 fn table() -> std::sync::MutexGuard<'static, Table> {
     TABLE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -153,7 +246,7 @@ pub fn bindable_keys() -> Vec<(u32, String)> {
 }
 
 // ---------------------------------------------------------------------------
-// The default table.
+// The default table and the user's file.
 // ---------------------------------------------------------------------------
 
 fn parse_default(text: &str) -> (Vec<Binding>, Vec<String>) {
@@ -256,12 +349,122 @@ fn parse_default(text: &str) -> (Vec<Binding>, Vec<String>) {
     (out, bad)
 }
 
+/// Where the user's file is: `LARP_KEYMAP_FILE`, else `keymappings.xml` in
+/// the larp folder (the one above `bin\`, where `controls.ini` goes).
+fn user_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("LARP_KEYMAP_FILE") {
+        let p = p.trim();
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let root = exe.parent()?.parent()?;
+    Some(root.join("keymappings.xml"))
+}
+
+/// The `<Item key="...">` entries of a `CustomMappings` file: id -> two slots.
+fn parse_user(text: &str) -> Result<Vec<(String, [Option<String>; 2])>, String> {
+    /// The tags and texts of the file (no entities, no comments: what a `CustomMappings` file holds).
+    #[derive(Debug, PartialEq)]
+    enum Tok {
+        Open(String, Option<String>),
+        Empty(String),
+        Close(String),
+        Text(String),
+    }
+    let mut toks = Vec::new();
+    let mut rest = text;
+    while let Some(lt) = rest.find('<') {
+        let txt = rest[..lt].trim();
+        if !txt.is_empty() {
+            toks.push(Tok::Text(txt.to_owned()));
+        }
+        let gt = rest[lt..].find('>').ok_or("unterminated tag")? + lt;
+        let tag = rest[lt + 1..gt].trim();
+        rest = &rest[gt + 1..];
+        if tag.starts_with('?') || tag.starts_with('!') {
+            continue;
+        }
+        if let Some(name) = tag.strip_prefix('/') {
+            toks.push(Tok::Close(name.trim().to_owned()));
+            continue;
+        }
+        let (body, empty) = match tag.strip_suffix('/') {
+            Some(b) => (b.trim(), true),
+            None => (tag, false),
+        };
+        let name = body.split_whitespace().next().unwrap_or("").to_owned();
+        let key = body
+            .find("key=\"")
+            .and_then(|at| body[at + 5..].split('"').next())
+            .map(str::to_owned);
+        toks.push(if empty { Tok::Empty(name) } else { Tok::Open(name, key) });
+    }
+    let start = toks
+        .iter()
+        .position(|t| matches!(t, Tok::Open(n, _) | Tok::Empty(n) if n == "Actions"))
+        .ok_or("no <Actions>")?;
+    if matches!(toks[start], Tok::Empty(_)) {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut i = start + 1;
+    let item = |t: Option<&Tok>| matches!(t, Some(Tok::Open(n, None)) if n == "Item");
+    let close = |t: Option<&Tok>| matches!(t, Some(Tok::Close(n)) if n == "Item");
+    while let Some(tok) = toks.get(i) {
+        let id = match tok {
+            Tok::Close(n) if n == "Actions" => break,
+            Tok::Open(n, Some(key)) if n == "Item" => key.clone(),
+            other => return Err(format!("unexpected {other:?} in <Actions>")),
+        };
+        i += 1;
+        let mut slots: [Option<String>; 2] = [None, None];
+        for slot in &mut slots {
+            match toks.get(i) {
+                Some(Tok::Empty(n)) if n == "Item" => i += 1,
+                t if item(t) => {
+                    i += 1;
+                    // `<Item>KEY</Item>` entries; the first is the key (more = a chord).
+                    while item(toks.get(i)) {
+                        if let (Some(Tok::Text(k)), true) = (toks.get(i + 1), close(toks.get(i + 2))) {
+                            if slot.is_none() {
+                                *slot = Some(k.clone());
+                            }
+                            i += 3;
+                        } else {
+                            return Err(format!("{id}: a key is not <Item>KEY</Item>"));
+                        }
+                    }
+                    if !close(toks.get(i)) {
+                        return Err(format!("{id}: slot not closed"));
+                    }
+                    i += 1;
+                }
+                other => return Err(format!("{id}: slot is {other:?}")),
+            }
+        }
+        if !close(toks.get(i)) {
+            return Err(format!("{id}: not two slots"));
+        }
+        i += 1;
+        out.push((id, slots));
+    }
+    Ok(out)
+}
+
 fn load() -> Table {
     let (bindings, bad) = parse_default(DEFAULT_TSV);
     if !bad.is_empty() {
         tracing::warn!(count = bad.len(), first = %bad.iter().take(6).cloned().collect::<Vec<_>>().join("; "), "keymap: lines of the default table not used");
     }
-    let t = Table { bindings };
+    let by_id: HashMap<String, usize> = bindings.iter().enumerate().map(|(i, b)| (b.id.clone(), i)).collect();
+    let mut t = Table {
+        mapped: vec![false; bindings.len()],
+        bindings,
+        by_id,
+        path: user_path(),
+    };
     let with_keys = t.bindings.iter().filter(|b| b.keys.iter().any(Option::is_some)).count();
     let mut origins: HashMap<&str, usize> = HashMap::new();
     for b in &t.bindings {
@@ -275,6 +478,33 @@ fn load() -> Table {
         origins = %origins.join(","),
         "keymap: default table (keymap_default.tsv: the default PC layout keys by action, the title's choices, sticks, pad roles)"
     );
+    if let Some(path) = t.path.clone() {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match parse_user(text.trim_start_matches('\u{feff}')) {
+                Ok(entries) => {
+                    let mut used = 0usize;
+                    let mut unknown = Vec::new();
+                    for (id, slots) in entries {
+                        let Some(&i) = t.by_id.get(&id) else {
+                            unknown.push(id);
+                            continue;
+                        };
+                        let keys = slots.map(|s| s.and_then(|n| parse_key(&n)));
+                        t.bindings[i].keys = keys;
+                        used += 1;
+                    }
+                    tracing::info!(
+                        path = %path.display(),
+                        differences = used,
+                        unknown = %unknown.join(","),
+                        "keymap: user key mappings read (only what differs from the table)"
+                    );
+                }
+                Err(why) => tracing::warn!(path = %path.display(), why, "keymap: the user key mappings file is not as the default PC layout's CustomMappings: not used"),
+            },
+            Err(_) => tracing::info!(path = %path.display(), "keymap: no user key mappings file (the table as is)"),
+        }
+    }
     let c = conflicts_of(&t.bindings);
     {
         tracing::info!(
@@ -508,6 +738,57 @@ pub fn conflicts() -> Vec<Conflict> {
     conflicts_of(&table().bindings)
 }
 
+// ---------------------------------------------------------------------------
+// What `crate::menumappings` puts in the resolver.
+// ---------------------------------------------------------------------------
+
+/// One slot of ours: its named source and compiled source, the parameter
+/// and the flags.
+pub(crate) struct Slot {
+    pub named: u32,
+    pub source: u32,
+    pub param: u32,
+    pub flags: u8,
+}
+
+/// What goes in: the slots (named + compiled sources) and the mappings.
+pub(crate) struct Plan {
+    pub slots: Vec<Slot>,
+    /// `{action, sequence, source}`, with the binding's index.
+    pub mappings: Vec<(u32, u32, u32, usize)>,
+    /// Per group: slots with a key, a sample.
+    pub groups: Vec<(String, usize, String)>,
+    pub with_key: usize,
+    pub stick_flags_from_title: usize,
+    pub esc_game: usize,
+    /// The sign check of the sticks: `binding: pad flags -> key flags -> value`.
+    pub stick_check: Vec<String>,
+    /// Rows of the pad mirror (origin `mirror`) left out: no pad pair in the active resolver.
+    pub mirror_without_pad: usize,
+}
+
+pub(crate) fn named_key(id: &str, slot: usize) -> u32 {
+    joaat(&format!("larp_kn_{id}_{slot}"))
+}
+pub(crate) fn source_key(id: &str, slot: usize) -> u32 {
+    joaat(&format!("larp_ks_{id}_{slot}"))
+}
+
+/// The flags that make a key (value 1) give what the stick gives at `dir`
+/// with the pad mapping's flags `pad` (`0xee9030`: bit 0 inverts, then
+/// without bit 1 `max(0, v)`).
+fn key_flags(pad: u8, dir: Dir) -> u8 {
+    let v = dir.stick_value();
+    let v = if pad & 1 != 0 { -v } else { v };
+    let v = if pad & 2 != 0 { v } else { v.max(0) };
+    match v {
+        1 => 0,
+        -1 => 3,
+        // A key that must give 0 (this way does not move the action now).
+        _ => 1,
+    }
+}
+
 /// The parameter a slot's key goes in as.
 fn slot_param(b: &Binding, key: Option<u32>, mouse: bool) -> u32 {
     match key {
@@ -525,6 +806,128 @@ fn slot_params(b: &Binding, key: Option<u32>, mouse: bool) -> Vec<u32> {
         return Vec::new();
     }
     vec![p]
+}
+
+/// The slots and mappings for a resolver: `sequences(action)` are the
+/// sequences of the title's own mappings of the action (none: `NONZERO`),
+/// `stick(action, axis)` the flags of its active pad mapping on that stick.
+pub(crate) fn plan(sequences: &dyn Fn(u32) -> Vec<u32>, stick: &dyn Fn(u32, u32) -> Option<u8>) -> Plan {
+    let mouse = crate::input_gates::gates().kbm_mouse;
+    let mut t = table();
+    let mut plan = Plan {
+        slots: Vec::new(),
+        mappings: Vec::new(),
+        groups: Vec::new(),
+        with_key: 0,
+        stick_flags_from_title: 0,
+        esc_game: 0,
+        stick_check: Vec::new(),
+        mirror_without_pad: 0,
+    };
+    let mut groups: Vec<(String, usize, Vec<String>)> = Vec::new();
+    let mut seq_cache: HashMap<u32, Vec<u32>> = HashMap::new();
+    for i in 0..t.bindings.len() {
+        if t.bindings[i].keys.iter().any(Option::is_some) {
+            t.mapped[i] = true;
+        }
+        if !t.mapped[i] {
+            continue;
+        }
+        let b = &t.bindings[i];
+        let flags = if b.dir == Dir::Button {
+            0
+        } else {
+            let pad = stick(b.action_hash, b.axis);
+            if pad.is_some() {
+                plan.stick_flags_from_title += 1;
+            }
+            let f = pad.unwrap_or(b.default_flags);
+            let g = key_flags(f, b.dir);
+            if matches!(b.id.as_str(), "INPUT_MOVE_UD:UP" | "INPUT_MOVE_UD:DOWN" | "INPUT_MOVE_LR:RIGHT" | "INPUT_MOVE_UP_ONLY" | "INPUT_FRONTEND_NAV_DOWN") {
+                let v = if g & 1 != 0 { -1 } else { 1 };
+                let v = if g & 2 != 0 { v } else { v.max(0) };
+                plan.stick_check.push(format!(
+                    "{}={}: pad flags {f} ({}) -> key flags {g} -> {v:+}",
+                    b.id,
+                    b.keys[0].map_or_else(|| "-".to_owned(), key_name),
+                    if pad.is_some() { "the title's active mapping" } else { "table default" }
+                ));
+            }
+            g
+        };
+        let mut seqs = seq_cache
+            .entry(b.action_hash)
+            .or_insert_with(|| {
+                let mut s = sequences(b.action_hash);
+                s.dedup();
+                s
+            })
+            .clone();
+        if seqs.is_empty() {
+            // The pad mirror (origin "mirror"): the key only counts with the action's
+            // pad pair in the ACTIVE resolver. Without it (the pad only in an option set that is
+            // off: 0x744AEDD7 in a test run, M zoomed the camera) the row gets no mapping: no NONZERO
+            // stand-in.
+            if b.origin == "mirror" {
+                plan.mirror_without_pad += 1;
+                continue;
+            }
+            seqs.push(SEQ_DIRECT);
+        }
+        for slot in 0..2 {
+            let params = slot_params(b, b.keys[slot], mouse);
+            let param = params.first().copied().unwrap_or(INVALID_SOURCE);
+            if param != INVALID_SOURCE {
+                plan.with_key += 1;
+                if param == KEY_ESC_GAME {
+                    plan.esc_game += 1;
+                }
+                match groups.iter_mut().find(|g| g.0 == b.group) {
+                    Some(g) => {
+                        g.1 += 1;
+                        if g.2.len() < 4 {
+                            g.2.push(format!("{}={}", b.id, key_name(param)));
+                        }
+                    }
+                    None => groups.push((b.group.clone(), 1, vec![format!("{}={}", b.id, key_name(param))])),
+                }
+            }
+            // A slot without a key gets no mapping: an INVALID_SOURCE
+            // binding is never updated by the mapper, so it stayed "live,
+            // state 4" when the action's other bindings went off with their
+            // context (measured in a test run: `INPUT_ENTER [2] none state=4` while
+            // the pad's and E's were `not live, state 0`), and the title's
+            // checks of an action's first binding (`0x50c3c0`: not live and
+            // state < 4 = the action is off) could be given it. A rebind
+            // compiles again (`apply`), so the slot comes back with its key.
+            if param == INVALID_SOURCE {
+                continue;
+            }
+            let (named, source) = (named_key(&b.id, slot), source_key(&b.id, slot));
+            plan.slots.push(Slot {
+                named,
+                source,
+                param,
+                flags,
+            });
+            for &seq in &seqs {
+                plan.mappings.push((b.action_hash, seq, source, i));
+            }
+        }
+    }
+    plan.groups = groups.into_iter().map(|(g, n, s)| (g, n, s.join(","))).collect();
+    plan
+}
+
+/// The binding's id for a mapping's index (logs).
+pub(crate) fn id_of(index: usize) -> String {
+    table().bindings.get(index).map_or_else(String::new, |b| b.id.clone())
+}
+
+/// Some binding has this key (as it reaches the mapper).
+pub(crate) fn has_binding(param: u32) -> bool {
+    let mouse = crate::input_gates::gates().kbm_mouse;
+    table().bindings.iter().any(|b| b.keys.iter().any(|&k| k.is_some() && slot_params(b, k, mouse).contains(&param)))
 }
 
 #[cfg(test)]
@@ -555,6 +958,15 @@ mod tests {
         esc_cancel_actions_of(&parse_default(DEFAULT_TSV).0)
     }
 
+    /// With `LARP_NATIVE_KEYMAP` off (unset in the tests, as on main) the keys
+    /// never go to the mapper by action and the virtual pad keeps its keyboard
+    /// binds (`gameinput::mouse::mnk_pad` as before).
+    #[test]
+    fn the_pad_keeps_its_keys_with_the_keymap_off() {
+        assert!(!live());
+        assert!(!pad_keys_off());
+    }
+
     #[test]
     fn esc_actions_of_the_table_are_not_the_pause() {
         let esc = esc_cancel_actions_of_default();
@@ -583,6 +995,32 @@ mod tests {
             "real conflicts in the default table: {:?}",
             real.iter().map(|c| format!("{} {} x {}", c.key, c.first, c.second)).collect::<Vec<_>>()
         );
+    }
+
+    /// The pad mirror (origin `mirror`) only goes in with the action's pad pair
+    /// in the active resolver: with no pairs its rows get no mapping (no NONZERO
+    /// stand-in, the 0x744AEDD7 case of a test run); with a pair they go in.
+    #[test]
+    fn mirror_rows_need_the_pad_pair() {
+        let mirrored = |t: &Table| -> Vec<u32> {
+            t.bindings
+                .iter()
+                .filter(|b| b.origin == "mirror" && b.keys.iter().any(Option::is_some))
+                .map(|b| b.action_hash)
+                .collect()
+        };
+        let without = plan(&|_| Vec::new(), &|_, _| None);
+        let ours = mirrored(&table());
+        assert!(!ours.is_empty(), "the default table has mirror rows");
+        assert_eq!(without.mirror_without_pad, ours.len());
+        let other_rows = |h: u32| table().bindings.iter().any(|b| b.action_hash == h && b.origin != "mirror");
+        for m in &without.mappings {
+            assert!(!ours.contains(&m.0) || other_rows(m.0), "mirror action {:#x} mapped without a pad pair", m.0);
+        }
+        let with = plan(&|_| vec![SEQ_DIRECT], &|_, _| None);
+        assert_eq!(with.mirror_without_pad, 0);
+        // (mouse keys go in only with LARP_NATIVE_KBM_MOUSE: count the keyboard ones)
+        assert!(with.mappings.iter().filter(|m| ours.contains(&m.0)).count() > 0);
     }
 
     /// The 13th column (`rotulo`): the label of an action without a name and

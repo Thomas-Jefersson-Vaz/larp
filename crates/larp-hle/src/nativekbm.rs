@@ -59,7 +59,11 @@
 //!    The pad's node gets a counting function too (logs only), so the
 //!    summary says whether a key reached the mapper by both paths (the
 //!    device's `KEY_*` and the virtual pad's `PAD_*` of the control the key
-//!    is bound to in `controls.ini`).
+//!    is bound to in `controls.ini`). With `LARP_NATIVE_KEYMAP=1`
+//!    (`crate::keymap`, N3 + N5) the keys act by action in the mapper and the
+//!    virtual pad's binds are off: Esc is sent as the pause's key 0xE8, keys
+//!    without a binding are counted, and the
+//!    summary must show `both_paths=0`.
 //! 2. A detour on the device's update `0x5457890`: counts the calls; with
 //!    `LARP_NATIVE_KBM_MOUSE=1` it does the update itself: the same key loop
 //!    (`0x43a1890` per changed key), then the real mouse through the title's
@@ -68,7 +72,7 @@
 //!    `MOUSE_LEFT..EXTRABTN2` and the wheel as presses. Without it the
 //!    device sends no mouse at all (its constants do not change).
 //!
-//! Hook patterns as `crate::mapmouse` (the code bytes of build 1.0.2.1
+//! Hook patterns as `crate::menumappings` (the code bytes of build 1.0.2.1
 //! are compared before anything is written or called; another build gets no
 //! hook and a warning), whose mouse handling is ported from Darner (GPL-3.0,
 //! TrustNo1, git.gtahub.st/trustno1/Darner, release v2026.12.04.01); this
@@ -785,7 +789,9 @@ unsafe extern "C" fn kbm_listener(context: usize, event: *const Event) {
                     }
                 }
             }
-
+            if crate::keymap::live() {
+                keymap_key(&mut e, vk as u32, pressed);
+            }
             if KEY_LINES.fetch_add(1, Ordering::Relaxed) < FIRST_KEY_LINES {
                 tracing::info!(
                     key = %param_label(param),
@@ -835,6 +841,36 @@ unsafe extern "C" fn kbm_listener(context: usize, event: *const Event) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The keys by action (`crate::keymap`, `LARP_NATIVE_KEYMAP=1`).
+// ---------------------------------------------------------------------------
+
+/// Keys pressed that no binding has, this window and lines so far.
+static UNBOUND_SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static UNBOUND_LINES: AtomicU64 = AtomicU64::new(0);
+const UNBOUND_LINES_MAX: u64 = 12;
+
+/// A key of the device on its way to the mapper: Esc goes as the pause's
+/// key (a screen's back by Esc comes with the title's contexts); a key with
+/// no binding is counted.
+fn keymap_key(e: &mut Event, vk: u32, pressed: bool) {
+    use crate::keymap::{KEY_ESCAPE, KEY_ESC_GAME};
+    let mut param = vk;
+    if vk == KEY_ESCAPE {
+        param = KEY_ESC_GAME;
+        e.id = (KEY_ESC_GAME << 8) | (e.id & 0xff);
+    }
+    if pressed && !crate::keymap::has_binding(param) {
+        set_bit(&UNBOUND_SEEN, param as usize & 0xff);
+        if UNBOUND_LINES.fetch_add(1, Ordering::Relaxed) < UNBOUND_LINES_MAX {
+            tracing::info!(
+                key = %crate::keymap::key_name(param),
+                frame = larp_gpu::frame::current(),
+                "keymap: key with no action in the table (it reaches the mapper; no mapping of ours names it)"
+            );
+        }
+    }
+}
 
 /// The pad's node calls this in place of `0x41c94d0` (counting only).
 unsafe extern "C" fn pad_listener(context: usize, event: *const Event) {
@@ -1083,7 +1119,17 @@ fn summary(base: usize) {
         .filter(|&k| read_u8(KEY_TABLE + half * 0x100 + k) != 0)
         .map(|k| param_label(k as u32))
         .collect::<Vec<_>>();
-
+    let unbound: [u64; 4] = std::array::from_fn(|i| UNBOUND_SEEN[i].swap(0, Ordering::Relaxed));
+    if crate::keymap::requested() {
+        tracing::info!(
+            frame = larp_gpu::frame::current(),
+            keymap_live = crate::keymap::live(),
+            pad_keys_off = crate::keymap::pad_keys_off(),
+            legacy_pad_keys = crate::keymap::legacy_pad_keys(),
+            keys_without_action = %names(&keys_of(unbound)),
+            "keymap: the last ~5 s (both_paths in the line below must be 0)"
+        );
+    }
     let (physical, mapper, duplicates, lost) = take_delivery();
     let legacy_pad = COUNTS.dual.load(Ordering::Relaxed);
     let (buttons_physical, buttons_mapper) =
@@ -1111,6 +1157,7 @@ fn summary(base: usize) {
             raw_residual = raw_residual(raw_in, raw_out, raw_released, pending_before, pending),
             host_pad = if host_pad { "attached" } else { "none" },
             mapper_pad = device_kind(slot_device(0)),
+            pad_keys_off = crate::keymap::pad_keys_off(),
             frame = larp_gpu::frame::current(),
             "native kbm: delivery check (the last ~5 s; physical = key table changes, mapper = KEY_* the mapper queued: exactly once is mapper = physical, duplicates = lost = 0 and legacy_pad = 0 with pad_keys_off; raw_in + the last raw_pending = raw_out + raw_released + raw_pending, raw_residual = 0)"
         );
