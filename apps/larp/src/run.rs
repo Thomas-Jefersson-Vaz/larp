@@ -265,7 +265,10 @@ pub fn run(
     // default; build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::contextprobe::install(image.base()) };
-
+    // The native mouse look (`LARP_NATIVE_MOUSE_LOOK=1`; off by default; build
+    // 1.0.2.1 only), before the menu mappings (which add its look mappings).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::mouselook::install(image.base()) };
     // The menu cursor actions' mouse mappings and events (`LARP_MENU_MAPPINGS=1`;
     // off by default; build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.

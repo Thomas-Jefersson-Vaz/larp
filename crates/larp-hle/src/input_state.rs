@@ -11,10 +11,12 @@
 //! - The window's mouse (written on the window's thread by [`note_message`]):
 //!   the cursor over the client area, the buttons, the wheel, the focus.
 //! - The menus: the cursor mappings are live (`crate::menumappings`).
+//! - The mouse axes' gain (`LARP_MINIGAME_MOUSE_GAIN`).
 //!
 //! Nothing here reads the title's memory or calls the title.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::LazyLock;
 
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -29,6 +31,8 @@ static ATTACHED: AtomicBool = AtomicBool::new(false);
 static UPDATE_OURS: AtomicBool = AtomicBool::new(false);
 /// The tick is in the mapper's update.
 static TICK_IN: AtomicBool = AtomicBool::new(false);
+/// The mapper's updates so far (the tick's count).
+static MAPPER_UPDATES: AtomicU64 = AtomicU64::new(0);
 /// The title's lock and unlock functions and the mapper's lock (0: unknown).
 static LOCK_FN: AtomicUsize = AtomicUsize::new(0);
 static UNLOCK_FN: AtomicUsize = AtomicUsize::new(0);
@@ -66,6 +70,17 @@ pub(crate) fn tick_placed() -> bool {
 
 pub(crate) fn set_tick_placed() {
     TICK_IN.store(true, Ordering::Release);
+}
+
+/// One more mapper update (the tick).
+pub(crate) fn note_mapper_update() {
+    MAPPER_UPDATES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// How many times the mapper's update ran (`crate::mouselook` takes one
+/// update's mouse once per camera node).
+pub(crate) fn mapper_updates() -> u64 {
+    MAPPER_UPDATES.load(Ordering::Relaxed)
 }
 
 type LockFn = unsafe extern "C" fn(usize);
@@ -388,6 +403,29 @@ pub(crate) fn menu_mappings_live() -> bool {
 
 pub(crate) fn set_menu_mappings_live() {
     MENU_MAPPINGS_LIVE.store(true, Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// The mouse axes (`keymap_mouse_axes.tsv`).
+// ---------------------------------------------------------------------------
+
+/// `LARP_MINIGAME_MOUSE_GAIN` (default 1, kept in 0.1..=50): the factor on
+/// `MOUSE_X/Y` while a stick minigame whose right-stick axes take the mouse
+/// is in the title's list of active contexts (`crate::contextprobe`). Those
+/// contexts switch the camera off (`INPUT_LOOK_LR/UD` disallowed), so the
+/// camera never sees the factor. One count is `crate::mouselook::UNIT`
+/// (1/127, set for the camera): a slow mouse gives 0.01-0.15 a frame,
+/// far from a stick pushed all the way; the probe of `0x8CA2E22A`/`0xBBA2A415`
+/// measures what the minigame needs.
+pub(crate) fn minigame_mouse_gain() -> f32 {
+    static GAIN: LazyLock<f32> = LazyLock::new(|| {
+        std::env::var("LARP_MINIGAME_MOUSE_GAIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|g| g.is_finite())
+            .map_or(1.0, |g| g.clamp(0.1, 50.0))
+    });
+    *GAIN
 }
 
 #[cfg(test)]

@@ -32,6 +32,8 @@ pub mod firstperson;
 mod host;
 pub mod input_gates;
 pub mod mousehook;
+pub mod mouselook;
+pub mod mousesens;
 pub mod modules;
 pub mod inputnames;
 mod registry;

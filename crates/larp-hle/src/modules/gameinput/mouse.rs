@@ -2973,6 +2973,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
     // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
     // holding `right_stick_mouse` (Alt) for minigames it stays here.
+    // With the native mouse look (LARP_NATIVE_MOUSE_LOOK=1, `mouselook`) the mouse goes to the
+    // title's mapper as MOUSE_X/Y (INPUT_LOOK_LR/UD), never to the stick.
     let (mut rx, mut ry) = if let Some(r) = right_drag {
         r
     } else if left_drag.is_some() {
@@ -2982,7 +2984,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         left_x = stronger(left_x, mx);
         left_y = stronger(left_y, my);
         (0.0, 0.0)
-    } else if !rs_mouse_held && crate::mousehook::camera_live() {
+    } else if (!rs_mouse_held && crate::mousehook::camera_live()) || crate::mouselook::active() {
         (0.0, 0.0)
     } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
         // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.

@@ -84,6 +84,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 use crate::input_state::{self, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_X1, BUTTON_X2, MouseNow};
+use crate::inputrules::MouseAxis;
 use crate::namehash::joaat;
 
 const PREFERRED: usize = 0x1_4000_0000;
@@ -195,6 +196,12 @@ const MOUSE_WHEEL_DOWN: u32 = 0x1009;
 const CURSOR_X: u32 = 0x2000;
 const CURSOR_Y: u32 = 0x2001;
 const CURSOR_ACCEPT: u32 = 0x2002;
+const MOUSE_X: u32 = 0x100a;
+const MOUSE_Y: u32 = 0x100b;
+const PAD_LX: u32 = 0x3010;
+const PAD_LY: u32 = 0x3011;
+const PAD_RX: u32 = 0x3012;
+const PAD_RY: u32 = 0x3013;
 const INVALID_SOURCE: u32 = 0xf000;
 
 /// Sequences of the data: `NONZERO` (918 of the 1,154 mappings, the
@@ -217,7 +224,7 @@ struct Source {
     param2: u32,
 }
 
-const SOURCES: [Source; 9] = [
+const SOURCES: [Source; 13] = [
     Source {
         name: "CURSOR_X",
         param: CURSOR_X,
@@ -263,6 +270,29 @@ const SOURCES: [Source; 9] = [
         param: MOUSE_EXTRABTN2,
         param2: INVALID_SOURCE,
     },
+    Source {
+        name: "MOUSE_X",
+        param: MOUSE_X,
+        param2: INVALID_SOURCE,
+    },
+    Source {
+        name: "MOUSE_Y",
+        param: MOUSE_Y,
+        param2: INVALID_SOURCE,
+    },
+    // The weapon wheel's selection (`INPUT_RADIAL_MENU_NAV_*`): the same
+    // relative axes in sources of their own, so the wheel keeps its own
+    // flags (the look sources take the camera's invert option).
+    Source {
+        name: "RADIAL_MOUSE_X",
+        param: MOUSE_X,
+        param2: INVALID_SOURCE,
+    },
+    Source {
+        name: "RADIAL_MOUSE_Y",
+        param: MOUSE_Y,
+        param2: INVALID_SOURCE,
+    },
 ];
 const S_X: usize = 0;
 const S_Y: usize = 1;
@@ -273,6 +303,64 @@ const S_WHEEL_UP: usize = 5;
 const S_WHEEL_DOWN: usize = 6;
 const S_X1: usize = 7;
 const S_X2: usize = 8;
+const S_MOUSE_X: usize = 9;
+const S_MOUSE_Y: usize = 10;
+const S_RADIAL_X: usize = 11;
+const S_RADIAL_Y: usize = 12;
+
+/// `LARP_NATIVE_MOUSE_LOOK` (`crate::mouselook`): the look actions get the
+/// mouse's relative axes, with the flags of the stick mapping the layout has
+/// active (bit 1 = whole axis, bit 0 = inverted: the title's invert option).
+const LOOK_MAPPINGS: [(&str, u32, usize, &[u32]); 2] = [
+    ("INPUT_LOOK_LR", SEQ_DIRECT, S_MOUSE_X, &[PAD_RX, PAD_LX]),
+    ("INPUT_LOOK_UD", SEQ_DIRECT, S_MOUSE_Y, &[PAD_RY, PAD_LY]),
+];
+const _: () = assert!(joaat("INPUT_LOOK_LR") == 0xa987_235f);
+const _: () = assert!(joaat("INPUT_LOOK_UD") == 0xd204_7988);
+/// With the mouse look (`crate::mouselook`): the weapon/radial wheel's
+/// selection by the mouse's relative axes, as the default PC layout (`INPUT_RADIAL_MENU_NAV_LR/UD`
+/// = `Mouse_Move_X/Y`; in the title's data only `PAD_RX/RY`, whole axis), with
+/// the flags of the wheel's own stick mapping in the active sets.
+///
+/// The title's weapon wheel itself: the context the title asks for when
+/// `INPUT_OPEN_WHEEL_MENU` completes (`0x632df0af`, `0x19cfa60` at that
+/// very frame, measured with the pad's LB) has 27 actions of its own, the named
+/// `INPUT_OPEN_WHEEL_MENU` and 26 without a name; its only stick axes are
+/// `0xC3F35F77` (`PAD_RX`, whole axis) and `0xD234FBFA` (`PAD_RY`, whole
+/// axis): the wheel's selection by the right stick, so the mouse's axes go
+/// there too (the title's control data, `keymap_default.tsv`).
+const RADIAL_MAPPINGS: [(&str, u32, usize, &[u32]); 4] = [
+    ("INPUT_RADIAL_MENU_NAV_LR", SEQ_DIRECT, S_RADIAL_X, &[PAD_RX, PAD_LX]),
+    ("INPUT_RADIAL_MENU_NAV_UD", SEQ_DIRECT, S_RADIAL_Y, &[PAD_RY, PAD_LY]),
+    ("0xC3F35F77", SEQ_DIRECT, S_RADIAL_X, &[PAD_RX, PAD_LX]),
+    ("0xD234FBFA", SEQ_DIRECT, S_RADIAL_Y, &[PAD_RY, PAD_LY]),
+];
+/// The general rule of the sticks: an axis of the right stick that is
+/// the own action of a context switching the camera off (`INPUT_LOOK_LR` and
+/// `INPUT_LOOK_UD` disallowed) gets the mouse's relative axes as a source of
+/// its own, as the wheel above (the camera does not read the mouse there).
+/// Generated from the control data: the car theft's
+/// minigame (`0xF4FDC93B`: `0x8CA2E22A`/`0xBBA2A415`) and
+/// the other stick minigames (`keymap_mouse_axes.tsv`, read by
+/// `crate::inputrules::mouse_axis_rows`).
+///
+/// `(action, source)` of the stick minigames' rows (contexts that switch the
+/// camera off), the wheel's own left out.
+fn minigame_axes() -> &'static [(&'static str, usize)] {
+    static LIST: LazyLock<Vec<(&'static str, usize)>> = LazyLock::new(|| {
+        crate::inputrules::mouse_axis_rows()
+            .iter()
+            .filter(|r| !RADIAL_MAPPINGS.iter().any(|m| m.0 == r.action))
+            .map(|r| (r.action, if r.axis == MouseAxis::X { S_RADIAL_X } else { S_RADIAL_Y }))
+            .collect()
+    });
+    &LIST
+}
+
+
+
+/// Whole axis, not inverted: what the default layout's `PAD_RX/RY` use.
+const FLAGS_WHOLE_AXIS: u8 = 2;
 
 /// The mappings of ours: the default PC layout's ones (`GameMenuMouse`/`FrontendMenu`):
 /// X/Y = mouse position, accept = left, cancel = right, scroll = wheel,
@@ -337,6 +425,8 @@ fn param_name(param: u32) -> &'static str {
         CURSOR_X => "CURSOR_X",
         CURSOR_Y => "CURSOR_Y",
         CURSOR_ACCEPT => "CURSOR_ACCEPT",
+        MOUSE_X => "MOUSE_X",
+        MOUSE_Y => "MOUSE_Y",
         INVALID_SOURCE => "INVALID_SOURCE",
         _ => "?",
     }
@@ -456,9 +546,22 @@ fn build_named_map(entries: &[[u32; 3]]) -> Vec<NamedGroup> {
     map
 }
 
-/// The mappings of ours this run: `{action, sequence, source}`.
+/// The mappings of ours this run: `{action, sequence, source}`; the look
+/// ones only with `crate::mouselook` in (placed before this module).
 fn active_mappings() -> &'static [(&'static str, u32, usize)] {
-    static LIST: LazyLock<Vec<(&'static str, u32, usize)>> = LazyLock::new(|| MAPPINGS.to_vec());
+    static LIST: LazyLock<Vec<(&'static str, u32, usize)>> = LazyLock::new(|| {
+        let mut list = MAPPINGS.to_vec();
+        if crate::mouselook::active() {
+            list.extend(
+                LOOK_MAPPINGS
+                    .iter()
+                    .chain(&RADIAL_MAPPINGS)
+                    .map(|&(action, sequence, source, _)| (action, sequence, source)),
+            );
+            list.extend(minigame_axes().iter().map(|&(action, source)| (action, SEQ_DIRECT, source)));
+        }
+        list
+    });
     &LIST
 }
 
@@ -607,6 +710,50 @@ unsafe fn compiled_len(resolver: usize, key: u32) -> Option<u32> {
     }
 }
 
+/// The flags (and parameter) of the stick axis an action has in the
+/// resolver's active sets: its `{sequence, source}` pairs, each source looked
+/// up in the root's source map (`root + 0x30`, the map `0x1c82440` compiles;
+/// items `{named, named2, flags}`) and each named source in the root's
+/// named-source map (`root + 0x20`, `{key, param, param2}`). The first of
+/// `wanted` (right stick, then left: the southpaw layouts) with the whole
+/// axis (flags bit 1) wins.
+///
+/// # Safety
+/// `resolver` is the resolver the title just compiled and `root` its control data.
+unsafe fn stick_flags(resolver: usize, root: usize, action: u32, wanted: &[u32]) -> Option<(u8, u32)> {
+    let mut found: Vec<(u8, u32)> = Vec::new();
+    // SAFETY: the resolver and its root, by contract (read only).
+    unsafe {
+        let (src_groups, src_data) = (((root + 0x30) as *const u32).read(), ((root + 0x38) as *const usize).read());
+        let (named_groups, named_data) =
+            (((root + ROOT_NAMED) as *const u32).read(), ((root + ROOT_NAMED + 8) as *const usize).read());
+        for (_, source) in action_pairs(resolver, action) {
+            let Some(at) = map_find(src_groups, src_data, 0x190, 0x18, source) else {
+                continue;
+            };
+            let count = ((at + 0xc) as *const u32).read() as usize;
+            let items = ((at + 0x10) as *const usize).read();
+            if items == 0 || count > 16 {
+                continue;
+            }
+            for i in 0..count {
+                let item = ((items + i * 12) as *const SourceItem).read_unaligned();
+                let Some(entry) = map_find(named_groups, named_data, 0xd0, 0xc, item.named) else {
+                    continue;
+                };
+                let param = ((entry + 4) as *const u32).read();
+                if wanted.contains(&param) && item.flags & 2 != 0 {
+                    found.push((item.flags, param));
+                }
+            }
+        }
+    }
+    wanted.iter().find_map(|w| found.iter().copied().find(|&(_, p)| p == *w))
+}
+
+/// The flags each look source got last (logged when they change).
+static LOOK_FLAGS_LOGGED: Mutex<[Option<(u8, u32)>; 8]> = Mutex::new([None; 8]);
+
 // ---------------------------------------------------------------------------
 // The compile detour.
 // ---------------------------------------------------------------------------
@@ -618,7 +765,7 @@ type NotifyFn = unsafe extern "C" fn(usize);
 type QueueEventFn = unsafe extern "C" fn(usize, *const Event);
 type ProcessEventsFn = unsafe extern "C" fn();
 
-/// `LARP_MENU_MAPPINGS=1`: the `INPUT_CURSOR_*` mappings and the
+/// `LARP_MENU_MAPPINGS=1`: the `INPUT_CURSOR_*` (and look) mappings and the
 /// mouse events.
 static MAPPINGS_ON: LazyLock<bool> = LazyLock::new(|| crate::input_gates::gates().menu_mappings);
 /// `LARP_NATIVE_KEYMAP=1` (`crate::keymap`): the keys by action.
@@ -668,10 +815,10 @@ unsafe extern "C" fn compile_hook(resolver: usize) {
 /// The flags of the action's active pad mapping on `axis`, or on the other
 /// stick's same axis (the southpaw sets): its `{sequence, source}` pairs,
 /// each source in the root's source map and each named source in the
-/// root's named-source map (any flags).
+/// root's named-source map, as [`stick_flags`] (any flags).
 ///
 /// # Safety
-/// `resolver` is the resolver the title just compiled and `root` its control data.
+/// As [`stick_flags`].
 unsafe fn pad_axis_flags(resolver: usize, root: usize, action: u32, axis: u32) -> Option<u8> {
     let mirror = axis ^ 2;
     // SAFETY: the resolver and its root, by contract (read only).
@@ -708,7 +855,7 @@ unsafe fn pad_axis_flags(resolver: usize, root: usize, action: u32, axis: u32) -
 }
 
 /// Adds our sets and sources to `resolver` through the title's functions:
-/// the menu set (`INPUT_CURSOR_*`; `LARP_MENU_MAPPINGS`) and the keys'
+/// the menu set (`INPUT_CURSOR_*`, look; `LARP_MENU_MAPPINGS`) and the keys'
 /// set (`crate::keymap`; `LARP_NATIVE_KEYMAP`).
 ///
 /// # Safety
@@ -854,6 +1001,33 @@ unsafe fn inject(resolver: usize) {
         count: 1 + u32::from(plan.is_some()),
         data: &*data.sets as *const SetGroup as usize,
     };
+    // The look sources take the flags of the layout's stick mapping (the
+    // title's invert option), read before ours go in.
+    if menu && crate::mouselook::active() {
+        let mut logged = LOOK_FLAGS_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, &(action, _, source, wanted)) in LOOK_MAPPINGS.iter().chain(&RADIAL_MAPPINGS).enumerate() {
+            // SAFETY: the resolver the title just compiled and its root.
+            let got = unsafe { stick_flags(resolver, root, action_hash(action), wanted) };
+            let flags = got.map_or(FLAGS_WHOLE_AXIS, |(f, _)| f);
+            data.items[source].flags = flags;
+            let now = Some((flags, got.map_or(0, |(_, p)| p)));
+            if logged[k] != now {
+                logged[k] = now;
+                tracing::info!(
+                    action,
+                    source = param_name(SOURCES[source].param),
+                    flags,
+                    inverted = flags & 1 != 0,
+                    from = %got.map_or_else(
+                        || "none found: whole axis, not inverted".to_owned(),
+                        |(_, p)| crate::inputnames::param_label(p),
+                    ),
+                    resolver = format_args!("{resolver:#x}"),
+                    "mouse look: invert from the title's set (the flags of the active stick mapping, bit 0 = inverted)"
+                );
+            }
+        }
+    }
     let fake = data.root.0.as_mut_ptr() as usize;
     // SAFETY: inside our 0x98-byte copy.
     unsafe {
@@ -973,6 +1147,7 @@ unsafe fn inject(resolver: usize) {
             layout = format_args!("{layout:#x}"),
             injection = n,
             mappings = mappings.len(),
+            look = crate::mouselook::active(),
             missing,
             "menu mappings: INPUT_CURSOR_* mappings added after the title compiled its control data; listeners told"
         );

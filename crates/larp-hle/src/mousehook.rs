@@ -94,10 +94,9 @@ pub(crate) fn direct_camera_asked(native_look_asked: bool) -> bool {
 }
 
 /// Direct 1:1 mouse camera is on by default when mouse and keyboard are active,
-/// unless opted out via `LARP_MOUSE_CAMERA=stick|0|off|false|emulated`.
-static WANTED: LazyLock<bool> = LazyLock::new(|| {
-    mouse::mnk_enabled() && parse_direct_camera(std::env::var("LARP_MOUSE_CAMERA").ok().as_deref())
-});
+/// unless opted out via `LARP_MOUSE_CAMERA=stick|0|off|false|emulated` (or left
+/// unset with `LARP_NATIVE_MOUSE_LOOK=1`, `crate::mouselook`).
+static WANTED: LazyLock<bool> = LazyLock::new(|| direct_camera_asked(crate::mouselook::requested()));
 /// Radians per count at `sensitivity = 1.0` (`LARP_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
     std::env::var("LARP_MOUSE_CAMERA_SENS")

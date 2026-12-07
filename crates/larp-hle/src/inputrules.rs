@@ -174,6 +174,99 @@ pub fn esc_route(active: &[u32], is_esc_cancel: impl Fn(u32) -> bool) -> Option<
     })
 }
 
+// ---------------------------------------------------------------------------
+// The mouse axes (`keymap_mouse_axes.tsv`).
+// ---------------------------------------------------------------------------
+
+/// The right-stick axes of the contexts that switch the camera off (the
+/// stick minigames), fed by the mouse: `action`, `X|Y`, contexts (hashes),
+/// mode (`delta`, `position:<hashes>`), tab-separated.
+const MOUSE_AXES_TSV: &str = include_str!("keymap_mouse_axes.tsv");
+
+/// The mouse's axis a row takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseAxis {
+    X,
+    Y,
+}
+
+/// How the title reads a row's axis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AxisMode {
+    /// As a motion.
+    Delta,
+    /// As the stick's POSITION in these contexts (a subset of the row's).
+    Position(Vec<u32>),
+}
+
+/// A row of [`MOUSE_AXES_TSV`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AxisRow {
+    pub action: &'static str,
+    pub axis: MouseAxis,
+    pub contexts: Vec<u32>,
+    pub mode: AxisMode,
+}
+
+fn hashes(text: &str) -> Vec<u32> {
+    text.split(',').filter_map(|h| u32::from_str_radix(h.trim(), 16).ok()).collect()
+}
+
+/// One line of the table (`None`: a comment, a blank line or not a row).
+fn parse_axis_row(line: &'static str) -> Option<AxisRow> {
+    if line.starts_with('#') || line.trim().is_empty() {
+        return None;
+    }
+    let f: Vec<&'static str> = line.split('\t').collect();
+    let axis = match f.get(1).map(|s| s.trim()) {
+        Some("X") => MouseAxis::X,
+        Some("Y") => MouseAxis::Y,
+        _ => return None,
+    };
+    let action = f[0].trim();
+    if action.is_empty() {
+        return None;
+    }
+    let contexts = f.get(2).map(|v| hashes(v)).unwrap_or_default();
+    let mode = match f.get(3).map(|m| m.trim()) {
+        Some(m) if m.starts_with("position:") => {
+            AxisMode::Position(hashes(&m["position:".len()..]).into_iter().filter(|h| contexts.contains(h)).collect())
+        }
+        _ => AxisMode::Delta,
+    };
+    Some(AxisRow { action, axis, contexts, mode })
+}
+
+/// The rows of the mouse axes' table.
+pub fn mouse_axis_rows() -> &'static [AxisRow] {
+    static ROWS: LazyLock<Vec<AxisRow>> = LazyLock::new(|| MOUSE_AXES_TSV.lines().filter_map(parse_axis_row).collect());
+    &ROWS
+}
+
+/// A context whose own right-stick axes take the mouse: a stick minigame.
+pub fn is_mouse_axis_context(hash: u32) -> bool {
+    mouse_axis_rows().iter().any(|r| r.contexts.contains(&hash))
+}
+
+/// The contexts where the title reads a row's axis as the stick's POSITION
+/// (there the mouse moves a centred stick, not a motion).
+pub fn mouse_axis_position_contexts() -> &'static [u32] {
+    static LIST: LazyLock<Vec<u32>> = LazyLock::new(|| {
+        let mut out = Vec::new();
+        for row in mouse_axis_rows() {
+            if let AxisMode::Position(hashes) = &row.mode {
+                for &h in hashes {
+                    if !out.contains(&h) {
+                        out.push(h);
+                    }
+                }
+            }
+        }
+        out
+    });
+    &LIST
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -367,5 +460,29 @@ pub(crate) mod tests {
         ] {
             assert!(!ui_menu_context(joaat(out)), "{out}");
         }
+    }
+
+    /// The mouse axes' rows name only contexts of this table (the rules
+    /// read the same contexts).
+    #[test]
+    fn mouse_axes_name_known_contexts() {
+        let unknown: Vec<String> = mouse_axis_rows()
+            .iter()
+            .flat_map(|r| r.contexts.iter().map(move |&h| (r.action, h)))
+            .filter(|&(_, h)| context(h).is_none())
+            .map(|(a, h)| format!("{a} {h:08X}"))
+            .collect();
+        assert!(unknown.is_empty(), "{unknown:?}");
+    }
+
+    /// Every line of the mouse axes' table is a row and its mode parses.
+    #[test]
+    fn the_mouse_axes_rows_parse() {
+        let rows = mouse_axis_rows();
+        let lines = MOUSE_AXES_TSV.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).count();
+        assert_eq!(rows.len(), lines);
+        assert_eq!(rows.iter().filter(|r| r.mode == AxisMode::Delta).count(), 4);
+        assert_eq!(mouse_axis_position_contexts(), &[0xd8f9_e406, 0xf4fd_c93b]);
+        assert!(is_mouse_axis_context(0x243f_5354));
     }
 }

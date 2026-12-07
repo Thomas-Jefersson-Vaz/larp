@@ -33,7 +33,7 @@
 //! under the same licence.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -357,7 +357,33 @@ static TRACKED: Mutex<Vec<Tracked>> = Mutex::new(Vec::new());
 static LIST_READ: AtomicBool = AtomicBool::new(false);
 /// A cursor context is in the title's list now.
 static CONTEXT_ON: AtomicBool = AtomicBool::new(false);
+/// A context of the mouse axes (`crate::inputrules::is_mouse_axis_context`: a
+/// stick minigame that switches the camera off) is in the title's list now.
+static AXIS_CONTEXT_ON: AtomicBool = AtomicBool::new(false);
 
+
+/// A stick minigame of the mouse axes is on: from the title's list of active
+/// contexts or the slots' tops read at the mapper's tick ([`tick`]); `None`:
+/// neither is read (the gain then stays off).
+pub(crate) fn mouse_axis_context_listed() -> Option<bool> {
+    let list = (LIST_READ.load(Ordering::Relaxed) && !LIST_REFUSED.load(Ordering::Relaxed))
+        .then(|| AXIS_CONTEXT_ON.load(Ordering::Relaxed));
+    let tick = TICK_READ.load(Ordering::Relaxed).then(|| TICK_AXIS.load(Ordering::Relaxed) != 0);
+    match (list, tick) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(false) || b.unwrap_or(false)),
+    }
+}
+
+/// A stick minigame whose mouse axes the title reads as the stick's POSITION
+/// is on (`keymap_mouse_axes.tsv`, 4th column `position`): that context, from
+/// the slots' tops at the tick or the title's list (0: none).
+pub(crate) fn position_axis_context() -> u32 {
+    match TICK_POSITION.load(Ordering::Relaxed) {
+        0 => LIST_POSITION.load(Ordering::Relaxed),
+        h => h,
+    }
+}
 /// The list could not be read as expected (another layout): the fallback stays.
 static LIST_REFUSED: AtomicBool = AtomicBool::new(false);
 
@@ -419,6 +445,12 @@ const TOP_UI_MENU: u64 = 2;
 static TICK_READ: AtomicBool = AtomicBool::new(false);
 /// The first menu top: `hash << 32 | slot << 8 | kind` (0: none).
 static TICK_MENU: AtomicU64 = AtomicU64::new(0);
+/// The first top that is a context of the mouse axes (0: none).
+static TICK_AXIS: AtomicU32 = AtomicU32::new(0);
+/// The first top that is a context of the mouse axes read as a position (0: none).
+static TICK_POSITION: AtomicU32 = AtomicU32::new(0);
+/// The position context in the title's list (0: none).
+static LIST_POSITION: AtomicU32 = AtomicU32::new(0);
 /// Every slot's top context at the last tick, lowest slot first.
 static TICK_TOPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
@@ -454,10 +486,14 @@ fn menu_top_kind(hash: u32) -> u64 {
     }
 }
 
+fn is_position_context(hash: u32) -> bool {
+    crate::inputrules::mouse_axis_position_contexts().contains(&hash)
+}
 
 /// The mapper's tick (`crate::nativekbm`, before the title's update): reads
 /// every slot's top context (`0x41cb7a0`, the mapper's lock held), keeps the
-/// first menu context and logs its changes with the frame. `true`: the tops were read (the tick then asks the window's
+/// first menu, mouse-axes and position contexts and logs their changes with
+/// the frame. `true`: the tops were read (the tick then asks the window's
 /// thread to let the mouse go / take it back in this same frame,
 /// `crate::menucursor::watch_state`).
 pub(crate) fn tick() -> bool {
@@ -465,12 +501,12 @@ pub(crate) fn tick() -> bool {
     if base == 0 || !TOP_OK.load(Ordering::Relaxed) {
         return false;
     }
-    let Some(menu) = crate::input_state::with_mapper_lock(|| {
+    let Some((menu, axis, position)) = crate::input_state::with_mapper_lock(|| {
         let slots = read_u32(CONTEXT_SLOTS).min(MOST_SLOTS);
         let user = u32::from(read_u8(CONTEXT_USER));
         // SAFETY: the title's function (bytes compared at install), its lock held.
         let top = unsafe { std::mem::transmute::<usize, ContextTopFn>(base + CONTEXT_TOP) };
-        let mut menu = 0u64;
+        let (mut menu, mut axis, mut position) = (0u64, 0u32, 0u32);
         let mut tops = Vec::new();
         for slot in 0..slots {
             let mut out = 0u32;
@@ -486,9 +522,15 @@ pub(crate) fn tick() -> bool {
                     menu = (u64::from(out) << 32) | (u64::from(slot) << 8) | kind;
                 }
             }
+            if axis == 0 && crate::inputrules::is_mouse_axis_context(out) {
+                axis = out;
+            }
+            if position == 0 && is_position_context(out) {
+                position = out;
+            }
         }
         *TICK_TOPS.lock().unwrap_or_else(|e| e.into_inner()) = tops;
-        menu
+        (menu, axis, position)
     }) else {
         return false;
     };
@@ -509,6 +551,17 @@ pub(crate) fn tick() -> bool {
             if menu != 0 { "let go" } else { "taken back after the 300 ms wait" }
         );
     }
+    let was_axis = TICK_AXIS.swap(axis, Ordering::Relaxed);
+    if was_axis != axis {
+        tracing::info!(
+            context = %label(if axis != 0 { axis } else { was_axis }),
+            on = axis != 0,
+            frame,
+            "menu context: a stick minigame whose right-stick axes take the mouse is {} on top of a slot at the mapper's tick",
+            if axis != 0 { "now" } else { "no longer" }
+        );
+    }
+    TICK_POSITION.store(position, Ordering::Relaxed);
     true
 }
 
@@ -608,13 +661,23 @@ fn poll_cursor_list() {
     }
     let mut tracked = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
     let mut on = false;
+    let mut axis_on = false;
+    let mut position = 0u32;
     let mut i = 0;
     while i < tracked.len() {
         let t = tracked[i];
+        let kind = if is_menu_context(t.hash) { "cursor" } else { "mouse axes" };
         // SAFETY: our caller's promise (the mapper's update, its lock held).
         match unsafe { in_title_list(t.result) } {
             Ok(Some(mode)) => {
-                on = true;
+                if is_menu_context(t.hash) {
+                    on = true;
+                } else {
+                    axis_on = true;
+                    if position == 0 && is_position_context(t.hash) {
+                        position = t.hash;
+                    }
+                }
                 if !t.seen {
                     tracked[i].seen = true;
                     tracing::info!(
@@ -624,6 +687,7 @@ fn poll_cursor_list() {
                         mode,
                         frame = larp_gpu::frame::current(),
                         asked_at_frame = t.since_frame,
+                        kind,
                         "menu context: a cursor context is in the title's list of active contexts"
                     );
                 }
@@ -636,6 +700,7 @@ fn poll_cursor_list() {
                     seen_before = t.seen,
                     frame = larp_gpu::frame::current(),
                     asked_at_frame = t.since_frame,
+                    kind,
                     "menu context: the cursor context is no longer in the title's list"
                 );
                 tracked.remove(i);
@@ -644,7 +709,14 @@ fn poll_cursor_list() {
             // request keeps the state it had (not a layout of another build).
             Err(why) if why.ends_with(UNREADABLE) => {
                 if t.seen {
-                    on = true;
+                    if is_menu_context(t.hash) {
+                        on = true;
+                    } else {
+                        axis_on = true;
+                        if position == 0 && is_position_context(t.hash) {
+                            position = t.hash;
+                        }
+                    }
                 }
                 i += 1;
             }
@@ -663,7 +735,18 @@ fn poll_cursor_list() {
         }
     }
     drop(tracked);
+    LIST_POSITION.store(position, Ordering::Relaxed);
     LIST_READ.store(true, Ordering::Relaxed);
+    let was_axis = AXIS_CONTEXT_ON.swap(axis_on, Ordering::Relaxed);
+    if was_axis != axis_on {
+        tracing::info!(
+            on = axis_on,
+            frame = larp_gpu::frame::current(),
+            gain = crate::input_state::minigame_mouse_gain(),
+            "menu context: the title {} a stick minigame whose right-stick axes take the mouse (keymap_mouse_axes.tsv; LARP_MINIGAME_MOUSE_GAIN applies there)",
+            if axis_on { "has" } else { "no longer has" }
+        );
+    }
     let was = CONTEXT_ON.swap(on, Ordering::Relaxed);
     if was != on {
         tracing::info!(
@@ -1032,6 +1115,12 @@ fn label(hash: u32) -> String {
     format!("{}({hash:#010x})", name_of(hash))
 }
 
+/// `Name(0x...)` of a context hash (`?` without a name, `-` not a context),
+/// for the other modules' log lines.
+pub(crate) fn context_label(hash: u32) -> String {
+    label(hash)
+}
+
 // ---------------------------------------------------------------------------
 // The detours.
 // ---------------------------------------------------------------------------
@@ -1053,7 +1142,7 @@ unsafe extern "C" fn probe_request(
     let ret =
         unsafe { std::mem::transmute::<usize, RequestFn>(original)(out, arg2, hash, arg4, arg5) };
     note_cursor_context(hash);
-    if is_menu_context(hash) {
+    if is_menu_context(hash) || crate::inputrules::is_mouse_axis_context(hash) {
         track_request(hash, out);
     }
     note_any_request(hash, out);

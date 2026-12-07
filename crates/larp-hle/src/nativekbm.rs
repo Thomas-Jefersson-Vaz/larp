@@ -243,6 +243,19 @@ pub fn requested() -> bool {
 }
 
 
+/// The title's "device in use" (the device byte of the last input,
+/// `[0xab7b114]`, what `0x85ea30` follows) is the engine's keyboard+mouse
+/// device attached by this module (`crate::mousesens`: the settings rows'
+/// condition 5).
+pub(crate) fn keyboard_mouse_in_use() -> bool {
+    if !input_state::keyboard_attached() || base() == 0 {
+        return false;
+    }
+    let kbm = KBM_INDEX.load(Ordering::Relaxed);
+    kbm != 0xff && read_u32(LAST_INPUT_FRAME) & 0xff == kbm
+}
+
+
 /// Raw mouse motion (`WM_INPUT`, while the mouse is captured) for
 /// `MOUSE_X/Y` (`LARP_NATIVE_KBM_MOUSE` only).
 static MOTION_X: AtomicI32 = AtomicI32::new(0);
@@ -413,9 +426,13 @@ fn release_if_asked(device: usize) {
         }
         drop(sent);
         input_state::clear_notches();
-        // The motion back to rest: one 0 each.
+        // The motion (and the centred stick) back to rest: one 0 each.
         let (x, y) = (MOTION_X.swap(0, Ordering::Relaxed), MOTION_Y.swap(0, Ordering::Relaxed));
         DELIVERY.raw_released.fetch_add(u64::from(x.unsigned_abs() + y.unsigned_abs()), Ordering::Relaxed);
+        {
+            let mut stick = STICK.lock().unwrap_or_else(|e| e.into_inner());
+            stick.at = [0.0; 2];
+        }
         let flags: u32 = 3;
         for (stored, param) in [(STORED_MOUSE_X, MOUSE_X), (STORED_MOUSE_Y, MOUSE_Y)] {
             // SAFETY: the title's sender with the device's own stored value.
@@ -466,14 +483,17 @@ type ListenerFn = unsafe extern "C" fn(usize, *const Event);
 
 /// In place of `TICK`: ours, then the title's update.
 unsafe extern "C" fn tick_hook() {
-    // The slots' tops before the update (menus): first, so the mouse's
-    // capture follows this frame's (the window's thread is asked to let the
-    // mouse go / take it back in this same frame).
+    input_state::note_mapper_update();
+    // The slots' tops before the update (menus, stick minigames): first, so
+    // the mouse look below and the mouse's capture follow this frame's
+    // (the window's thread is asked to let the mouse go / take it back in
+    // this same frame).
     if crate::contextprobe::tick() {
         crate::menucursor::watch_state();
     }
     if *NATIVE_ON {
         native_tick();
+        crate::mouselook::tick();
     }
     let original = ORIGINAL_TICK.load(Ordering::Acquire);
     // SAFETY: the detour stored the copy before the hook could be reached.
@@ -559,7 +579,130 @@ fn native_tick() {
         }
     }
     wrap_pad(base);
+    if crate::mouselook::active() {
+        send_look_motion(base);
+    }
     summary(base);
+}
+
+
+/// The centred axis (the PC RAGE's `IOMS_MOUSE_CENTEREDAXIS`, which the
+/// title has neither in data nor in code): while a stick minigame that reads the stick's POSITION is on (the
+/// Slim Jim `0xF4FDC93B`, the two-stick lockpick `0xD8F9E406`: `0x36f1e10`
+/// reads the value clamped to [-1, 1] every frame and sums nothing), the
+/// mouse's counts move a point that starts at the centre, kept in the unit
+/// disc (pushed past the edge it slides round it: only the angle changes,
+/// what the lockpick uses), and that point is `MOUSE_X/Y`. The mapper's
+/// source record keeps it while the mouse is still. On leaving, one 0 (the
+/// record is sticky: without it the camera would turn on).
+struct Stick {
+    /// The position context on (0: none).
+    context: u32,
+    at: [f32; 2],
+    next_log_us: u64,
+}
+
+static STICK: Mutex<Stick> = Mutex::new(Stick {
+    context: 0,
+    at: [0.0; 2],
+    next_log_us: 0,
+});
+
+/// Keeps `p` inside the unit disc (on its edge, same angle).
+fn clamp_unit_disc(p: [f32; 2]) -> [f32; 2] {
+    let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+    if r > 1.0 { [p[0] / r, p[1] / r] } else { p }
+}
+
+/// The values to send as `MOUSE_X/Y` for a position context (`Some`), or
+/// `None`: the motion of this update as usual. One count is
+/// `crate::mouselook::UNIT` times `LARP_MINIGAME_MOUSE_GAIN` of the radius.
+fn centred_axis(dx: i32, dy: i32, context: u32) -> Option<[f32; 2]> {
+    let mut stick = STICK.lock().unwrap_or_else(|e| e.into_inner());
+    let frame = larp_gpu::frame::current();
+    if context == 0 {
+        if stick.context == 0 {
+            return None;
+        }
+        tracing::info!(
+            context = %crate::contextprobe::context_label(stick.context),
+            last_x = stick.at[0],
+            last_y = stick.at[1],
+            frame,
+            "native kbm: stick minigame (position) left: one 0 sent as MOUSE_X/Y (the source record is sticky: the camera stays still)"
+        );
+        stick.context = 0;
+        stick.at = [0.0; 2];
+        return Some([0.0; 2]);
+    }
+    if stick.context != context {
+        stick.context = context;
+        stick.at = [0.0; 2];
+        tracing::info!(
+            context = %crate::contextprobe::context_label(context),
+            gain = input_state::minigame_mouse_gain(),
+            counts_for_radius_1 = 1.0 / (crate::mouselook::UNIT * input_state::minigame_mouse_gain()),
+            frame,
+            "native kbm: stick minigame (position, keymap_mouse_axes.tsv): the mouse moves a centred stick kept in the unit disc; MOUSE_X/Y = its position, not the motion"
+        );
+    }
+    let unit = crate::mouselook::UNIT * input_state::minigame_mouse_gain();
+    stick.at = clamp_unit_disc([stick.at[0] + dx as f32 * unit, stick.at[1] + dy as f32 * unit]);
+    let now = now_us();
+    if (dx != 0 || dy != 0) && now >= stick.next_log_us {
+        stick.next_log_us = now + 1_000_000;
+        tracing::info!(
+            context = %crate::contextprobe::context_label(context),
+            x = stick.at[0],
+            y = stick.at[1],
+            radius = (stick.at[0] * stick.at[0] + stick.at[1] * stick.at[1]).sqrt(),
+            frame,
+            "native kbm: stick minigame (position): MOUSE_X/Y sent as the stick's position (at most one line a second)"
+        );
+    }
+    Some(stick.at)
+}
+
+/// `LARP_NATIVE_MOUSE_LOOK`: the raw counts since the last mapper update,
+/// summed, as one `MOUSE_X` and one `MOUSE_Y` (`crate::mouselook::UNIT`
+/// each) by the device's own sender, which sends a value only when it
+/// changed (so one 0 at the first update without motion, as the source
+/// records keep their last value). Runs in the tick, before the title's
+/// update applies the queue: the events count in this update.
+fn send_look_motion(base: usize) {
+    if !input_state::keyboard_attached() || !input_state::update_ours() {
+        return;
+    }
+    let device = base + KBM_DEVICE;
+    // SAFETY: the title's sender (bytes compared at install).
+    let value_event = unsafe { std::mem::transmute::<usize, ValueEventFn>(base + VALUE_EVENT) };
+    let dx = MOTION_X.swap(0, Ordering::Relaxed);
+    let dy = MOTION_Y.swap(0, Ordering::Relaxed);
+    DELIVERY.raw_out.fetch_add(u64::from(dx.unsigned_abs() + dy.unsigned_abs()), Ordering::Relaxed);
+    let flags: u32 = 3;
+    let mut events = 0u32;
+    let mut zero = false;
+    let gain = if input_state::minigame_mouse_gain() != 1.0 && crate::contextprobe::mouse_axis_context_listed() == Some(true) {
+        input_state::minigame_mouse_gain()
+    } else {
+        1.0
+    };
+    // A stick minigame that reads the stick's POSITION (`position`): the
+    // centred axis; else the motion of this update.
+    let values = centred_axis(dx, dy, crate::contextprobe::position_axis_context());
+    for (i, (stored, param, counts)) in [(STORED_MOUSE_X, MOUSE_X, dx), (STORED_MOUSE_Y, MOUSE_Y, dy)].into_iter().enumerate() {
+        let v = values.map_or(counts as f32 * crate::mouselook::UNIT * gain, |p| p[i]);
+        // SAFETY: the device's stored value (inside the static device object).
+        let before = unsafe { ((device + stored) as *const f32).read_volatile() };
+        if before != v {
+            events += 1;
+            zero |= v == 0.0;
+        }
+        // SAFETY: the title's sender with the device's own stored value, on
+        // the mapper's thread under the input lock (as the device's update).
+        unsafe { value_event(device, device + stored, param, &flags, v) };
+    }
+    crate::mouselook::note_sent(dx, dy, events, zero);
 }
 
 /// Logs a waiting reason once per reason.
@@ -1139,11 +1282,15 @@ unsafe extern "C" fn kbm_update_hook(device: usize, arg: usize) {
         value(STORED_CURSOR_X, CURSOR_X, mouse.position[0]);
         value(STORED_CURSOR_Y, CURSOR_Y, mouse.position[1]);
     }
-    let dx = MOTION_X.swap(0, Ordering::Relaxed);
-    let dy = MOTION_Y.swap(0, Ordering::Relaxed);
-    DELIVERY.raw_out.fetch_add(u64::from(dx.unsigned_abs() + dy.unsigned_abs()), Ordering::Relaxed);
-    value(STORED_MOUSE_X, MOUSE_X, dx as f32 * read_f32(CURSOR_SCALE_X));
-    value(STORED_MOUSE_Y, MOUSE_Y, dy as f32 * read_f32(CURSOR_SCALE_Y));
+    if !crate::mouselook::active() {
+        // With `LARP_NATIVE_MOUSE_LOOK` the tick sends `MOUSE_X/Y` once per
+        // mapper update (`send_look_motion`).
+        let dx = MOTION_X.swap(0, Ordering::Relaxed);
+        let dy = MOTION_Y.swap(0, Ordering::Relaxed);
+        DELIVERY.raw_out.fetch_add(u64::from(dx.unsigned_abs() + dy.unsigned_abs()), Ordering::Relaxed);
+        value(STORED_MOUSE_X, MOUSE_X, dx as f32 * read_f32(CURSOR_SCALE_X));
+        value(STORED_MOUSE_Y, MOUSE_Y, dy as f32 * read_f32(CURSOR_SCALE_Y));
+    }
     MOUSE_EVENTS.fetch_add(count, Ordering::Relaxed);
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if !LOGGED.swap(true, Ordering::Relaxed) {

@@ -80,3 +80,13 @@ and the cursor actions. A context left with none of them, outside the group `Gam
 Columns: hash of the UI input context's `ActionContext`; name; `1` (a menu). Lists the simple-menu
 input contexts that let the mouse go. The weapon/audio wheels, phone camera, photo mode and map are
 not listed.
+
+## keymap_mouse_axes.tsv: mouse on the right stick (`inputrules::mouse_axis_rows`)
+
+Columns: action; mouse axis `X`/`Y`; context hashes; mode. The modes:
+
+- `delta`: the motion;
+- `position:<contexts>`: the title reads the stick's position there, so the axis is sent as a
+  centred stick.
+
+The tests `the_mouse_axes_rows_parse` and `mouse_axes_name_known_contexts` check the rows.
