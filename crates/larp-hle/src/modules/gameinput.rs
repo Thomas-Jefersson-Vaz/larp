@@ -233,6 +233,14 @@ fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
 }
 
+/// A pad of the host (XInput or PlayStation; not the keyboard's stand-in)
+/// pressed something in the last ~0.3 s: `crate::lastinput` tells a real
+/// pad from the stand-in pad's echo of the keyboard and mouse.
+pub(crate) fn host_pad_recent() -> bool {
+    let now = now();
+    ACTIVITY.0.iter().any(|until| now < until.load(Ordering::Relaxed))
+}
+
 #[cfg(test)]
 #[test]
 fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {

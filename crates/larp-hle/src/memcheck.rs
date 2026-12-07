@@ -486,11 +486,12 @@ fn watched_copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub enum Hook {
     MouseLook = 0,
-    MouseSens = 1,
+    LastInput = 1,
+    MouseSens = 2,
 }
 
-const HOOKS: usize = 2;
-const HOOK_NAMES: [&str; HOOKS] = ["mouselook", "mousesens"];
+const HOOKS: usize = 3;
+const HOOK_NAMES: [&str; HOOKS] = ["mouselook", "lastinput", "mousesens"];
 static HOOK_NS: [AtomicU64; HOOKS] = [const { AtomicU64::new(0) }; HOOKS];
 static HOOK_CALLS: [AtomicU64; HOOKS] = [const { AtomicU64::new(0) }; HOOKS];
 const SUMMARY_EVERY_US: u64 = 5_000_000;
