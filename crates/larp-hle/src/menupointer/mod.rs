@@ -274,6 +274,11 @@ enum Mode {
 
 /// `LARP_MENU_POINTER`; unset: on with `LARP_MENU_CURSOR`.
 static MODE: LazyLock<Mode> = LazyLock::new(|| {
+    // Upstream's Input mode Gamepad: no mouse on the menus.
+    use crate::modules::gameinput::mouse::{ControlsMode, controls_mode};
+    if controls_mode() == ControlsMode::Pad {
+        return Mode::Off;
+    }
     if larp_core::switch::tri("LARP_MENU_POINTER").unwrap_or_else(|| larp_core::switch::on("LARP_MENU_CURSOR")) {
         return Mode::On;
     }
