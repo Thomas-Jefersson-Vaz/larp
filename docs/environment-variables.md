@@ -66,6 +66,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_NATIVE_FLIGHT_MOUSE_RECENTER_RAMP_MS` | `0`..`10000` | `300` | With `LARP_NATIVE_FLIGHT_MOUSE=1`: the idle recenter is a linear ramp this long (no jolt); `0` = at once. |
 | `LARP_NATIVE_FLIGHT_MOUSE_RETURN_MS` | `0`..`10000` | `0` | With `LARP_NATIVE_FLIGHT_MOUSE=1`: a half-life back to the centre with the mouse still, on top of the idle recenter; `0` = none. |
 | `LARP_MINIGAME_MOUSE_GAIN` | `0.1`..`50` | `1` | With `LARP_NATIVE_KBM_MOUSE=1`: factor on `MOUSE_X/Y` while a stick minigame whose right-stick axes take the mouse is active (those contexts switch the camera off). |
+| `LARP_KEYBOARD_ART` | `0`, `1` | `1` with `LARP_NATIVE_KEYMAP=1`, else `0` | Experimental (build 1.0.2.1; the store of the device in use at `0x223302d` is byte-checked): on the title's Controls screen (Settings > Controls) the pad picture (`IMG_Gamepad`, texture `CONTROLLER`, BC7 1024x512) is swapped in its upload for a keyboard and mouse drawn at run time in the pad's style, while the title's device in use is the keyboard and mouse attached by `LARP_NATIVE_KBM=1`. The keys of the 18 cells' actions of the preview selected on the tab (on foot, aiming, vehicles...) are lit, from the key table (`larp_hle::keymap`; redrawn when the preview or a binding changes). Only the texture whose level-0 hash is the pad's is touched. Lines `keyboard art: ...`, `texswap: ...`. |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |

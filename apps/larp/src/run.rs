@@ -309,6 +309,28 @@ pub fn run(
     // bytes), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::lastinput::install(image.base()) };
+    // The keyboard picture of the Controls screen: drawn in place of the
+    // pad's texture `CONTROLLER` while the title's device in use is the
+    // keyboard+mouse, with the keys (`larp_hle::keymap`'s bindings) of the
+    // preview selected on the tab (build 1.0.2.1). `LARP_KEYBOARD_ART`; unset,
+    // on with the keys by action (`LARP_NATIVE_KEYMAP=1`). Before the title runs.
+    if larp_core::switch::tri("LARP_KEYBOARD_ART").unwrap_or_else(larp_hle::keymap::requested) {
+        larp_gpu::texswap::arm();
+        // SAFETY: the mapped title image, mapped for the process's life; no
+        // title thread runs yet.
+        unsafe {
+            larp_game::keyboard_art::watch(
+                image.base(),
+                || {
+                    larp_hle::keymap::bindings()
+                        .into_iter()
+                        .map(|b| (b.id, b.keys.map(|k| k.map(larp_hle::keymap::key_name))))
+                        .collect()
+                },
+                larp_gpu::texswap::set_controller_art,
+            )
+        };
+    }
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
