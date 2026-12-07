@@ -25,7 +25,9 @@
 //!   `0x2a53ee0`, what the pad's X gives; its own conditions: `+0x155`);
 //! - the right click is not ours: it is the mouse source of the action
 //!   `INPUT_MAP_MENU_CANCEL` in the key table (back / exit, as Esc); the side
-//!   buttons are nothing here.
+//!   buttons are nothing here (the tabs are `crate::menupointer`'s);
+//! - on the map screen's tab bar or side bar (`crate::menupointer::map_ui_at`)
+//!   no click, drag or zoom.
 //! With the keys by action (`LARP_NATIVE_KEYMAP=1`) no pad is pressed;
 //! otherwise (the default) the clicks keep their pad pulses (A/B/X/LB/RB/LT/RT)
 //! as before; `LARP_MAP_MOUSE_PAD=1`/`0` picks either way.
@@ -1005,6 +1007,24 @@ fn queue_drag(dx: i32, dy: i32, prev_norm: [f32; 2], cur_norm: [f32; 2]) {
     }
 }
 
+/// The mouse (share of the client area) is on the map screen's tab bar or
+/// side bar (`crate::menupointer::map_ui_at`): logged the first times.
+fn on_map_ui(norm: [f32; 2], what: &str) -> bool {
+    if !crate::menupointer::map_ui_at(norm) {
+        return false;
+    }
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) < 20 {
+        tracing::info!(
+            what,
+            nx = norm[0],
+            ny = norm[1],
+            "mouse and keyboard: map: on the tab bar or side bar: left to the menu pointer (no click, drag or zoom on the map)"
+        );
+    }
+    true
+}
+
 /// The window's mouse messages (its thread). The title still gets them.
 pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
     if BASE.load(Ordering::Relaxed) == 0 {
@@ -1035,6 +1055,11 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
             CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            // On the map's tab bar or side bar the press is `crate::menupointer`'s:
+            // no click (A on release) and no drag start here.
+            if on_map_ui(norm, "press") {
+                return;
+            }
             let held = Some(Held {
                 origin: (x, y),
                 last: (x, y),
@@ -1089,6 +1114,12 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
         wm::WM_MOUSEWHEEL => {
             let delta = wheel_delta(wparam, *WHEEL_INVERT);
             let wheel_only = *MODE == MapMouse::Wheel;
+            // Over the map's tab bar or side bar the wheel is `crate::menupointer`'s
+            // (no zoom). Not with the wheel only: no cursor there (the mouse stays
+            // captured, so the menu pointer is off on the map), the wheel is the map's.
+            if !wheel_only && on_map_ui(cursor_norm(), "wheel") {
+                return;
+            }
             if !wheel_only {
                 CURSOR_ACTIVE.store(true, Ordering::Relaxed);
             }

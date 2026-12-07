@@ -112,6 +112,8 @@ mod wheel;
 use wheel::*;
 mod tabs;
 use tabs::*;
+mod map;
+use map::*;
 
 const PREFERRED: usize = 0x1_4000_0000;
 
@@ -381,7 +383,7 @@ fn menu_on() -> bool {
         && *MODE == Mode::On
         && context_steady()
         && !crate::modules::gameinput::mouse::mouse_captured()
-        && !crate::mapmouse::is_map_open_now()
+        && (!crate::mapmouse::is_map_open_now() || map_on())
         && !crate::settings::is_open()
 }
 
@@ -403,7 +405,7 @@ static CONTEXT_LAST_ON_US: AtomicU64 = AtomicU64::new(0);
 /// A menu with the cursor actions is on (the probe's lines), whatever the mouse does.
 fn menu_shown() -> bool {
     context_steady()
-        && !crate::mapmouse::is_map_open_now()
+        && (!crate::mapmouse::is_map_open_now() || map_on())
         && !crate::settings::is_open()
 }
 
@@ -437,6 +439,18 @@ fn menu_shown() -> bool {
 // Clicks and the wheel on the map itself stay `crate::mapmouse`'s: this part
 // acts only inside the rects it publishes ([`map_ui_at`]).
 // ---------------------------------------------------------------------------
+
+/// The mouse (share of the client area) is on the map's tab bar or side bar:
+/// a click or the wheel there is this module's, not the map's. For
+/// `crate::mapmouse` too (its click, drag and wheel would skip these rects).
+pub(crate) fn map_ui_at(pos: [f32; 2]) -> bool {
+    let ui = lock(&MAP_UI);
+    let now = now_us();
+    if ui.at_us == 0 || now.saturating_sub(ui.at_us) > 500_000 {
+        return false;
+    }
+    contains(&ui.header, pos) || ui.side.iter().any(|(_, r, at)| now.saturating_sub(*at) <= 300_000 && contains(r, pos))
+}
 
 /// One look at `root`'s screen, from a call of the title on that screen's
 /// navigation (whatever thread runs it; `st` is held, so one look at a time).
@@ -579,7 +593,32 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
         // focused item's focus visual off (`0x230b540`, the nav keeps its index);
         // keys / pad / wheel take the focus back (hover off until the mouse moves).
         let pos = [f32::from_bits(POS_X.load(Ordering::Relaxed)), f32::from_bits(POS_Y.load(Ordering::Relaxed))];
-        let hit_item = ui_point(&r.canvas, pos).and_then(|p| r.items.iter().find(|i| contains(&i.rect, p)).copied());
+        // The world map's screen: only the side bar's items are the mouse's here
+        // (an item as large as the map is the map, `crate::mapmouse`'s).
+        let on_map = map_on();
+        let ours = |i: &Item| !on_map || !map_item_is_map(&r.canvas, &i.rect);
+        if on_map {
+            let mut rects: Vec<[f32; 4]> = r.items.iter().filter(|i| ours(i)).map(|i| share_of(&r.canvas, &i.rect)).collect();
+            let mut leaves: Vec<u64> = r.items.iter().filter(|i| ours(i)).map(|i| i.leaf).collect();
+            leaves.sort_unstable();
+            leaves.dedup();
+            for leaf in leaves {
+                if let Some(w) = nav_widget(leaf) {
+                    // SAFETY: the owner thread; a live leaf's widget.
+                    let lr = widget_rect(base, w);
+                    if !map_item_is_map(&r.canvas, &lr) {
+                        rects.push(share_of(&r.canvas, &lr));
+                    }
+                }
+            }
+            // Kept for the time the index has the focus (`map_index_frame`):
+            // the items first, in the order of their rects.
+            let kept: Vec<Item> = r.items.iter().filter(|i| ours(i)).copied().collect();
+            map_keep_root(root, &kept, rects.clone());
+            map_publish_side(root, rects);
+        }
+        let hit_item =
+            ui_point(&r.canvas, pos).and_then(|p| r.items.iter().filter(|i| ours(i)).find(|i| contains(&i.rect, p)).copied());
         let hit = hit_item.map_or(0, |i| i.widget);
         let moves = MOVES.load(Ordering::Relaxed);
         let moved = moves != st.moves_seen;
@@ -590,10 +629,13 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
             && let Some(item) = hit_item
             && item.widget != focus
         {
-            let cause = "hover";
+            let cause = if on_map { "hover on the map's side bar" } else { "hover" };
             // SAFETY: the owner thread; a live item of this look.
             if focus_native(base, st, r, &item, cause) {
                 note_latency(now_us().saturating_sub(MOVE_US.load(Ordering::Relaxed)));
+                if on_map {
+                    MAP_SIDE_FOCUS.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         let focus = {
@@ -663,7 +705,7 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
         // reads on gets the title's "lost the focus" (one highlight).
         // (Not on the world map: the mouse on the map is the map's, the side
         // bar keeps the focus visual the title gave it.)
-        if !suspended && pointer == 0 && st.dimmed == 0 && focus != 0 && r.items.iter().any(|i| i.widget == focus) {
+        if !on_map && !suspended && pointer == 0 && st.dimmed == 0 && focus != 0 && r.items.iter().any(|i| i.widget == focus) {
             // SAFETY: the owner thread; a live item of this look.
             highlight(base, focus, false);
             st.dimmed = focus;
@@ -871,7 +913,7 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
         if CLICK_PENDING.load(Ordering::Relaxed) && !click_on_unfocused(click_at) && CLICK_PENDING.swap(false, Ordering::Relaxed) {
             let pos = [f32::from_bits(CLICK_POS_X.load(Ordering::Relaxed)), f32::from_bits(CLICK_POS_Y.load(Ordering::Relaxed))];
             let p = ui_point(&r.canvas, pos);
-            let item = p.and_then(|p| r.items.iter().find(|i| contains(&i.rect, p)).copied());
+            let item = p.and_then(|p| r.items.iter().filter(|i| ours(i)).find(|i| contains(&i.rect, p)).copied());
             let tab = p.and_then(|p| tab_at(base, &st.tabs, p));
             // A header of the tab control: select that index the control's way.
             let header = p.and_then(|p| {
@@ -885,7 +927,7 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
             // The tab bar (`rage__fwuiTabHeaderControl`): a tab, or the arrows
             // beside it (on the world map it is the map frame's: `map_frame`).
             let bar_hit = p
-                .filter(|_| item.is_none() && st.tab_header != 0)
+                .filter(|_| item.is_none() && st.tab_header != 0 && !on_map)
                 // SAFETY: the owner thread; the header checked by class inside.
                 .and_then(|p| tab_header_hit(base, st.tab_header, p));
             if let Some(hit) = bar_hit {
@@ -1002,6 +1044,30 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                             right = ?right,
                             bar = ?bar,
                             "menu pointer: click on a value control (its real rect)"
+                        );
+                    }
+                } else if on_map {
+                    // The map's side bar: the click puts the title's focus on the
+                    // item (its focus event is what the map's script answers:
+                    // the blade opens, the blip is shown). The press itself is
+                    // the map's (`crate::mapmouse` turns a click into the map's
+                    // accept on release): accepting here too would do it twice.
+                    // SAFETY: the owner thread.
+                    let ok = r.focused == item.widget || focus_native(base, st, r, &item, "click on the map's side bar");
+                    if ok {
+                        MAP_SIDE_FOCUS.fetch_add(1, Ordering::Relaxed);
+                        // Then the D-pad right's `MenuOption` to the `drillIn`
+                        // hotkey (opens the item), once the map's script has
+                        // turned that hotkey on for the focused item.
+                        *lock(&DRILL_PENDING) = Some((item.widget, now_us()));
+                    }
+                    if log {
+                        tracing::info!(
+                            item = format_args!("{:#x}", item.widget),
+                            index = item.index,
+                            leaf = format_args!("{:#x}", item.leaf),
+                            focused = ok,
+                            "menu pointer: map: click on a side-bar item: focus put on it natively (0x232e8a0/0x232ed00), then MenuOption to the drillIn hotkey"
                         );
                     }
                 } else {
@@ -1147,6 +1213,7 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
         // lists step as below.
         if wheel != 0
             && hit == 0
+            && !on_map
             && SECONDARY_SCROLL_OK.load(Ordering::Relaxed)
             && let Some(p) = ui_point(&r.canvas, pos)
             // SAFETY: the owner thread (the frame look); the calls' bytes matched at install.
@@ -1336,6 +1403,21 @@ unsafe fn frame_update(base: usize) {
         // The screens on now: the roots of the navs the title made (and, with
         // the world map open, the map screen's own, found from its tree).
         let mut roots_seen: Vec<u64> = Vec::new();
+        if map_on() {
+            // SAFETY: the UI's owner thread with its store locked.
+            roots_seen = map_frame(base);
+            if menu_on() {
+                // SAFETY: as above.
+                map_index_frame(base, &mut st);
+            }
+        } else if lock(&MAP_UI).at_us != 0 {
+            *lock(&MAP_UI) = MapUi {
+                header: [f32::NAN; 4],
+                side: Vec::new(),
+                at_us: 0,
+            };
+            map_index_forget();
+        }
         for cell in &LIVE {
             let nav = cell.load(Ordering::Acquire);
             if nav == 0 {
@@ -1464,6 +1546,20 @@ fn summary() {
         wheel_list_ends = WHEEL_LIST_ENDS.swap(0, Ordering::Relaxed),
         "menu pointer: the last ~5 s"
     );
+    let (map_tabs, map_side) = (MAP_TAB_CLICKS.swap(0, Ordering::Relaxed), MAP_SIDE_FOCUS.swap(0, Ordering::Relaxed));
+    if map_on() || map_tabs != 0 || map_side != 0 {
+        let ui = lock(&MAP_UI);
+        tracing::info!(
+            map_on = map_on(),
+            tab_bar = ?ui.header,
+            side_rects = ui.side.len(),
+            tab_clicks = map_tabs,
+            side_focus_moves = map_side,
+            drill_ins = DRILLS.swap(0, Ordering::Relaxed),
+            tab_bar_known = format_args!("{:#x}", lock(&TAB_BAR).0),
+            "menu pointer: map: the last ~5 s (tab bar and side-bar rects as shares of the window)"
+        );
+    }
 }
 
 /// Live `uiScreenHotkeyBehavior`s (the tabs' LB/RB are candidates), noted
@@ -1650,6 +1746,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             // On the world map only a click on its tab bar or side bar is ours.
             if menu_on()
                 && let Some([nx, ny]) = client_norm(hwnd, x, y)
+                && (!map_on() || map_ui_at([nx, ny]))
             {
                 POS_X.store(nx.to_bits(), Ordering::Relaxed);
                 POS_Y.store(ny.to_bits(), Ordering::Relaxed);
@@ -1664,7 +1761,9 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
         }
         wm::WM_LBUTTONUP => BUTTON_HELD.store(false, Ordering::Relaxed),
         wm::WM_MOUSEWHEEL => {
-            if !menu_on() {
+            // On the world map the wheel zooms the map, except over its tab bar or side bar.
+            let pos = [f32::from_bits(POS_X.load(Ordering::Relaxed)), f32::from_bits(POS_Y.load(Ordering::Relaxed))];
+            if !menu_on() || (map_on() && !map_ui_at(pos)) {
                 WHEEL_REST.store(0, Ordering::Relaxed);
                 return;
             }
@@ -1911,6 +2010,7 @@ pub unsafe fn install(base: usize) {
             && bytes_match(base, TAB_ITEM_TYPE_ID, &0x0966_3b0d_u32.to_le_bytes())
             && bytes_match(base, ACCEPT_TYPE_ID, &0x4557_a5df_u32.to_le_bytes())
             && bytes_match(base, RESET_SINGLE_TYPE_ID, &0x8e7c_f5a6_u32.to_le_bytes())
+            && bytes_match(base, MENU_OPTION_TYPE_ID, &MENU_OPTION_TYPE_VALUE.to_le_bytes())
             && bytes_match(base, FOCUSED_WIDGET, &FOCUSED_WIDGET_CODE);
         let Some(sections) = sections_of(base) else {
             tracing::warn!("menu pointer: the title's .text/.rdata not found: no mouse on the menus' items");
@@ -2026,6 +2126,15 @@ pub unsafe fn install(base: usize) {
         install_hotkeys(base);
         // SAFETY: the caller's promise.
         install_class(base, "tab selectable", TAB_VTABLE, TAB_FIRST, &TAB_SLOTS, on_tab as *const () as usize);
+        // SAFETY: the caller's promise.
+        install_class(
+                base,
+                "uiMapCursorBehavior (the world map's screen)",
+                MAP_CURSOR_VTABLE,
+                MAP_CURSOR_FIRST,
+                &MAP_CURSOR_SLOTS,
+                on_map_cursor as *const () as usize,
+            );
         // SAFETY: the caller's promise.
         install_frame(base);
         tracing::info!(

@@ -433,6 +433,7 @@ pub(super) unsafe fn unfocused_look(base: usize, st: &mut State, root: u64, slot
         if !menu_on() || (frame_live() && !FROM_FRAME.with(Cell::get)) {
             return;
         }
+        let on_map = map_on();
         // The screen that has the focus now.
         let chosen = CHOSEN_ROOT.load(Ordering::Relaxed);
         // Only a screen of the focused one's input context, in its top layer,
@@ -440,7 +441,8 @@ pub(super) unsafe fn unfocused_look(base: usize, st: &mut State, root: u64, slot
         // opened took the focus back every frame). Its items are then not the
         // mouse's: their rects go, so a click there stays the focused screen's.
         // The world map's side bar keeps its measured path.
-        if chosen != root
+        if !on_map
+            && chosen != root
             // SAFETY: checked reads only.
             && let Err(why) = may_focus_across(chosen, root, now)
         {
@@ -462,12 +464,15 @@ pub(super) unsafe fn unfocused_look(base: usize, st: &mut State, root: u64, slot
             }
             return;
         }
-        let ours: Vec<Item> = items;
+        let ours: Vec<Item> = items.into_iter().filter(|i| !on_map || !map_item_is_map(&canvas, &i.rect)).collect();
         {
             let shares: Vec<[f32; 4]> = ours.iter().map(|i| share_of(&canvas, &i.rect)).collect();
             let mut rects = lock(&UNFOCUSED_RECTS);
             rects.retain(|(x, _, at)| *x != root && now.saturating_sub(*at) <= 2 * UNFOCUSED_FRESH_US);
             rects.extend(shares.iter().copied().filter(rect_ok).map(|r| (root, r, now)));
+            if on_map {
+                map_publish_side(root, shares);
+            }
         }
         if ours.is_empty() {
             return;
@@ -493,14 +498,27 @@ pub(super) unsafe fn unfocused_look(base: usize, st: &mut State, root: u64, slot
         let Some(item) = clicked.or(hovered) else {
             return;
         };
-        let cause = if clicked.is_some() { "click on a list without the focus" } else { "hover on a list without the focus" };
+        let cause = match (clicked.is_some(), on_map) {
+            (true, true) => "click on the map's side bar (its list without the focus)",
+            (true, false) => "click on a list without the focus",
+            (false, true) => "hover on the map's side bar (its list without the focus)",
+            (false, false) => "hover on a list without the focus",
+        };
         // SAFETY: the caller's promise; live navs and items of this look.
         let ok = focus_across(base, from, root, &item);
+        if ok && on_map {
+            MAP_SIDE_FOCUS.fetch_add(1, Ordering::Relaxed);
+        }
         let mut accepted = None;
         if clicked.is_some() && ok {
-            // SAFETY: the owner thread; a live item.
-            accepted = Some(accept_item(base, item.widget));
-            ACCEPTED.fetch_add(1, Ordering::Relaxed);
+            if on_map {
+                // The side bar's click: `MenuOption` to `drillIn` once it is on.
+                *lock(&DRILL_PENDING) = Some((item.widget, now_us()));
+            } else {
+                // SAFETY: the owner thread; a live item.
+                accepted = Some(accept_item(base, item.widget));
+                ACCEPTED.fetch_add(1, Ordering::Relaxed);
+            }
         }
         static LINES: AtomicU32 = AtomicU32::new(0);
         if LINES.fetch_add(1, Ordering::Relaxed) < 80 {
