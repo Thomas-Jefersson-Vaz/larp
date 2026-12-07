@@ -349,6 +349,38 @@ pub(super) unsafe fn controls_of(base: usize, item: &Item) -> (Option<[f32; 4]>,
     }
 }
 
+
+/// The key-mapping row (`crate::keymapscreen::row_of`, class and kind
+/// checked there with checked reads) behind a list item: the item itself,
+/// else a pointer held in its first 0x240 bytes (the row's data; the offset
+/// found is logged). (row value, offset; `u64::MAX` = the item itself.)
+///
+/// # Safety
+/// `widget` is title memory (its image, heaps or stacks) that no Rust value
+/// owns or borrows, of an object alive for the call, on the UI thread, as
+/// `crate::memcheck::read` requires; it is read only through the checked [`rd`].
+pub(super) unsafe fn keymap_row_of(widget: u64) -> Option<(u32, u64)> {
+    // SAFETY: every address here is `widget` (the caller's promise) or a
+    // pointer read out of it through the checked `rd`, handed to `row_of`,
+    // which checks its class and kind with checked reads; on the UI thread.
+    unsafe {
+        if let Some(row) = crate::keymapscreen::row_of(widget as usize) {
+            return Some((row, u64::MAX));
+        }
+        (8..0x240u64).step_by(8).find_map(|off| {
+            let p = rd::<u64>(widget + off);
+            (p > 0x1_0000 && p >> 47 == 0 && p % 8 == 0)
+                .then(|| crate::keymapscreen::row_of(p as usize))
+                .flatten()
+                .map(|row| (row, off))
+        })
+    }
+}
+
+
+pub(super) static RCLICK_PENDING: AtomicBool = AtomicBool::new(false);
+pub(super) static RCLICK_POS_X: AtomicU32 = AtomicU32::new(0);
+pub(super) static RCLICK_POS_Y: AtomicU32 = AtomicU32::new(0);
 pub(super) static CLICK_PENDING: AtomicBool = AtomicBool::new(false);
 /// The left button is down (a drag on a bar follows it).
 pub(super) static BUTTON_HELD: AtomicBool = AtomicBool::new(false);

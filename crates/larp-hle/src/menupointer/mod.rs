@@ -1046,6 +1046,36 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                             "menu pointer: click on a value control (its real rect)"
                         );
                     }
+                } else if let Some((row, found_at)) = keymap_row_of(item.widget) {
+                    // A row of the CONTROL SCHEME mapping list (`crate::keymapscreen`):
+                    // the title's focus on it, then that page's own click (left half
+                    // = key 1, right half = key 2) instead of the plain accept.
+                    if r.focused != item.widget {
+                        // The owner thread.
+                        focus_native(base, st, r, &item, "click on a mapping row");
+                    }
+                    let fraction = if item.rect[2] > 0.0 { ((x - item.rect[0]) / item.rect[2]).clamp(0.0, 1.0) } else { 0.0 };
+                    // The row is known by its own value: `click(row, slot)` is what
+                    // `click_focused(fraction)` does for the focused row, without
+                    // waiting for the page's next look to see the new focus.
+                    let capturing = crate::keymapscreen::capturing();
+                    let started = !capturing && crate::keymapscreen::click(row, crate::keymapscreen::slot_at(fraction));
+                    if started {
+                        ACCEPTED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if log {
+                        tracing::info!(
+                            item = format_args!("{:#x}", item.widget),
+                            index = item.index,
+                            row,
+                            found_at = format_args!("{found_at:#x}"),
+                            fraction,
+                            slot = crate::keymapscreen::slot_at(fraction) + 1,
+                            capturing,
+                            started,
+                            "menu pointer: click on a key-mapping row: focus natively, then keymapscreen::click (left half = key 1, right half = key 2)"
+                        );
+                    }
                 } else if on_map {
                     // The map's side bar: the click puts the title's focus on the
                     // item (its focus event is what the map's script answers:
@@ -1156,6 +1186,37 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                     // SAFETY: the owner thread; the ranged behaviour of a live item.
                     std::mem::transmute::<usize, SetFn>(base + RANGED_SET)(ranged, t);
                     VALUE_CHANGES.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        // Right click: on a key-mapping row that slot is cleared (left half = key
+        // 1, right half = key 2); anywhere else nothing (Esc goes back).
+        if RCLICK_PENDING.swap(false, Ordering::Relaxed) && !crate::keymapscreen::capturing() {
+            let pos = [f32::from_bits(RCLICK_POS_X.load(Ordering::Relaxed)), f32::from_bits(RCLICK_POS_Y.load(Ordering::Relaxed))];
+            let p = ui_point(&r.canvas, pos);
+            let item = p.and_then(|p| r.items.iter().find(|i| ours(i) && contains(&i.rect, p)).copied());
+            if let (Some(p), Some(item)) = (p, item)
+                && let Some((row, found_at)) = keymap_row_of(item.widget)
+            {
+                if r.focused != item.widget {
+                    // The owner thread; a live item of this look.
+                    focus_native(base, st, r, &item, "right click on a mapping row");
+                }
+                let fraction = if item.rect[2] > 0.0 { ((p[0] - item.rect[0]) / item.rect[2]).clamp(0.0, 1.0) } else { 0.0 };
+                let slot = crate::keymapscreen::slot_at(fraction);
+                let cleared = crate::keymapscreen::clear_click(row, slot);
+                static RLINES: AtomicU32 = AtomicU32::new(0);
+                if RLINES.fetch_add(1, Ordering::Relaxed) < 40 {
+                    tracing::info!(
+                        item = format_args!("{:#x}", item.widget),
+                        index = item.index,
+                        row,
+                        found_at = format_args!("{found_at:#x}"),
+                        fraction,
+                        slot = slot + 1,
+                        cleared,
+                        "menu pointer: right click on a key-mapping row: focus natively, then keymapscreen::clear_click: slot cleared (left half = key 1, right half = key 2)"
+                    );
                 }
             }
         }
@@ -1743,6 +1804,11 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             }
         }
         wm::WM_LBUTTONDOWN => {
+            // The key-remap page is capturing (a mouse button may be the new
+            // key): the click belongs to it, not to the menu.
+            if crate::keymapscreen::capturing() {
+                return;
+            }
             // On the world map only a click on its tab bar or side bar is ours.
             if menu_on()
                 && let Some([nx, ny]) = client_norm(hwnd, x, y)
@@ -1760,10 +1826,26 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             }
         }
         wm::WM_LBUTTONUP => BUTTON_HELD.store(false, Ordering::Relaxed),
+        wm::WM_RBUTTONDOWN => {
+            // The key-remap page is capturing: the button may be the new key.
+            if crate::keymapscreen::capturing() {
+                return;
+            }
+            // Looked at in the next frame look: a key-mapping row under it
+            // gets that slot cleared; anywhere else nothing is done.
+            if menu_on()
+                && let Some([nx, ny]) = client_norm(hwnd, x, y)
+                && (!map_on() || map_ui_at([nx, ny]))
+            {
+                RCLICK_POS_X.store(nx.to_bits(), Ordering::Relaxed);
+                RCLICK_POS_Y.store(ny.to_bits(), Ordering::Relaxed);
+                RCLICK_PENDING.store(true, Ordering::Relaxed);
+            }
+        }
         wm::WM_MOUSEWHEEL => {
             // On the world map the wheel zooms the map, except over its tab bar or side bar.
             let pos = [f32::from_bits(POS_X.load(Ordering::Relaxed)), f32::from_bits(POS_Y.load(Ordering::Relaxed))];
-            if !menu_on() || (map_on() && !map_ui_at(pos)) {
+            if !menu_on() || crate::keymapscreen::capturing() || (map_on() && !map_ui_at(pos)) {
                 WHEEL_REST.store(0, Ordering::Relaxed);
                 return;
             }
