@@ -51,7 +51,10 @@
 //!   the icon movie has (the key table's first slot first) is swapped into
 //!   entry [0], so the title keeps that one: the action's key: the mapping of the device in
 //!   use. With the pad, untouched.
-//!   The title's other callers of `0x50c420` are left alone.
+//!   With `LARP_FIRST_BINDING_KEYS` (on unless set off) the same for every
+//!   other caller of `0x50c420` (the title's readers of a held press, a
+//!   double press, a fired action), with the binding pressed now (state
+//!   4..=7 or fired) first, else the live key/mouse one.
 //! - `0x1b4e3d0`: notes the action (`id`, `user`) for the thread.
 //! - `0x1b4e4a0`: decides the device in use; with the keyboard and mouse it
 //!   picks the action's key source: the item whose `param` is a
@@ -620,7 +623,22 @@ struct Armed {
     id: u16,
     user: u8,
     caller: usize,
+    /// One of [`ICON_LOOKUPS`] (else another caller, with
+    /// [`FIRST_BINDING_KEYS`]).
+    icon: bool,
 }
+
+/// `LARP_FIRST_BINDING_KEYS` (`larp_core::switch`; on unless set off): with
+/// the keyboard and mouse in use, EVERY caller of `0x50c420` (not only the
+/// icon lookups: the title's readers of a held press, a double press, a
+/// fired action) gets the action's active binding, else its live key/mouse
+/// binding, in entry [0], so those readers follow the key that drives it.
+static FIRST_BINDING_KEYS: LazyLock<bool> =
+    LazyLock::new(|| larp_core::switch::tri("LARP_FIRST_BINDING_KEYS").unwrap_or(true));
+
+/// A binding's sequence states that mean it is being pressed now
+/// (`+0x1c`, with the "fired" byte): the active binding of [`FIRST_BINDING_KEYS`].
+const ACTIVE_STATES: std::ops::RangeInclusive<u32> = 4..=7;
 
 /// A value of the title's memory, through `crate::memcheck`'s guarded copy
 /// (`None` when the copy faults).
@@ -824,7 +842,8 @@ unsafe extern "C" fn first_binding_entry() {
 }
 
 /// `0x50c420` called from `caller`: with the keyboard and mouse in use, for
-/// the title's icon lookups, the `0x3d3f80` it runs reorders the action's
+/// the title's icon lookups and (`LARP_FIRST_BINDING_KEYS`) every other caller,
+/// the `0x3d3f80` it runs reorders the action's
 /// bindings ([`bindings_hook`]); then the title's own function. No caller
 /// keeps the binding past its call (read 1.0.2.1: each releases the
 /// counter before it returns; `0x22dd3c0` hands it to `0x6fa320`, which
@@ -841,9 +860,9 @@ unsafe extern "C" fn first_binding_from(manager: usize, out: usize, key: usize, 
             let icon = ICON_LOOKUPS.iter().any(|&(at, _)| at == rva);
             // The title's `{u16 id, u8 user}`, read as `0x50c420` reads it
             // (through `crate::memcheck`); read only.
-            let pair = if icon && key >= 0x1_0000 && keyboard_in_use() { read_pair(key) } else { None };
+            let pair = if (icon || *FIRST_BINDING_KEYS) && key >= 0x1_0000 && keyboard_in_use() { read_pair(key) } else { None };
             if let Some((id, user)) = pair {
-                ARMED.with(|a| a.set(Some(Armed { id, user, caller: rva })));
+                ARMED.with(|a| a.set(Some(Armed { id, user, caller: rva, icon })));
             }
             pair.is_some()
         };
@@ -880,6 +899,13 @@ struct BindingSeen {
     keys: Vec<u32>,
     /// Its `KEY_*`/`MOUSE_*` parameters, icon or not.
     inputs: Vec<u32>,
+}
+
+impl BindingSeen {
+    /// Pressed now: fired, or in one of [`ACTIVE_STATES`].
+    fn active(&self) -> bool {
+        self.fired || ACTIVE_STATES.contains(&self.state)
+    }
 }
 
 /// The binding at `binding`: its bytes, its compiled source and the
@@ -987,7 +1013,7 @@ unsafe fn put_key_binding_first(armed: Armed, key: usize, vector: usize) {
             return;
         };
         if count == 0 || count > room || entries < 0x1_0000 {
-            tally_lookup(armed, &[], None);
+            tally_lookup(armed, &[], None, false);
             return;
         }
         let count = count.min(MOST_BINDINGS) as usize;
@@ -1005,19 +1031,35 @@ unsafe fn put_key_binding_first(armed: Armed, key: usize, vector: usize) {
             })
         };
         let first = |fits: &dyn Fn(&BindingSeen) -> bool| seen.iter().position(|b| b.as_ref().is_some_and(fits));
-        let live_pick = by_order(&|b, k| b.live && b.keys.contains(&k)).or_else(|| first(&|b| b.live && !b.keys.is_empty()));
-        // No live key binding and the title's own [0] is not live either (a
-        // hint text naming an action outside its context, e.g. "use Focus"
-        // with INPUT_SPECIAL_ABILITY): the title shows [0] anyway, so with the
-        // keyboard in use the key binding of that same action stands in its
-        // place, the key table's first slot first (same rule, liveness aside).
-        let first_live = seen.first().and_then(Option::as_ref).is_some_and(|b| b.live);
-        let picked = live_pick.or_else(|| {
-            if first_live {
-                return None;
+        let (picked, active) = if armed.icon {
+            let live_pick =
+                by_order(&|b, k| b.live && b.keys.contains(&k)).or_else(|| first(&|b| b.live && !b.keys.is_empty()));
+            // No live key binding and the title's own [0] is not live either (a
+            // hint text naming an action outside its context, e.g. "use Focus"
+            // with INPUT_SPECIAL_ABILITY): the title shows [0] anyway, so with the
+            // keyboard in use the key binding of that same action stands in its
+            // place, the key table's first slot first (same rule, liveness aside).
+            let first_live = seen.first().and_then(Option::as_ref).is_some_and(|b| b.live);
+            let picked = live_pick.or_else(|| {
+                if first_live {
+                    return None;
+                }
+                by_order(&|b, k| b.keys.contains(&k)).or_else(|| first(&|b| !b.keys.is_empty()))
+            });
+            (picked, false)
+        } else {
+            // Another caller ([`FIRST_BINDING_KEYS`]): the binding pressed
+            // now (with a key or mouse input first), else the live key/mouse
+            // binding, the key table's first slot first.
+            let active = first(&|b| b.active() && !b.inputs.is_empty()).or_else(|| first(&|b| b.active()));
+            match active {
+                Some(at) => (Some(at), true),
+                None => (
+                    by_order(&|b, k| b.live && b.inputs.contains(&k)).or_else(|| first(&|b| b.live && !b.inputs.is_empty())),
+                    false,
+                ),
             }
-            by_order(&|b, k| b.keys.contains(&k)).or_else(|| first(&|b| !b.keys.is_empty()))
-        });
+        };
         if let Some(at) = picked
             && at > 0
             && let (Some(first), Some(other)) =
@@ -1036,24 +1078,35 @@ unsafe fn put_key_binding_first(armed: Armed, key: usize, vector: usize) {
                     crate::memcheck::write(entries + at * 16, other);
                 }
         }
-        tally_lookup(armed, &seen, picked);
+        tally_lookup(armed, &seen, picked, active);
     }
 }
 
 /// Counts a lookup and logs it once per (action, caller, binding shown).
-fn tally_lookup(armed: Armed, seen: &[Option<BindingSeen>], picked: Option<usize>) {
-    let Armed { id, user, caller } = armed;
+fn tally_lookup(armed: Armed, seen: &[Option<BindingSeen>], picked: Option<usize>, active: bool) {
+    let Armed { id, user, caller, icon } = armed;
     let picked_binding = picked.and_then(|at| seen.get(at)).and_then(Option::as_ref);
-    let shown_key = picked_binding.and_then(|b| b.keys.first()).copied().unwrap_or(NO_SOURCE);
+    let shown_key = picked_binding
+        .and_then(|b| if icon { b.keys.first() } else { b.inputs.first().or(b.params.first()) })
+        .copied()
+        .unwrap_or(NO_SOURCE);
     let new = {
         let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
-        log.lookups += 1;
-        match picked {
-            Some(0) => log.key_first_already += 1,
-            Some(_) => log.key_moved_first += 1,
-            None => log.no_key_binding += 1,
+        if icon {
+            log.lookups += 1;
+            match picked {
+                Some(0) => log.key_first_already += 1,
+                Some(_) => log.key_moved_first += 1,
+                None => log.no_key_binding += 1,
+            }
+        } else {
+            log.gameplay_lookups += 1;
+            if picked.is_some_and(|at| at > 0) {
+                log.moved_first += 1;
+                log.active_moved += u64::from(active);
+            }
         }
-        log.lookups_seen.len() < MOST_LINES && log.lookups_seen.insert((id, caller, shown_key))
+        log.lookups_seen.len() < MOST_LINES && log.lookups_seen.insert((id, caller, shown_key, active))
     };
     if new {
         let (name, hash) = action_text(Some((id, user)));
@@ -1072,25 +1125,42 @@ fn tally_lookup(armed: Armed, seen: &[Option<BindingSeen>], picked: Option<usize
             })
             .collect::<Vec<_>>()
             .join("; ");
+        let what = if active { "active" } else if icon { "key" } else { "key/mouse" };
         let shown = match picked {
-            Some(0) => format!("[0] already: {}", param_label(shown_key)),
-            Some(at) => format!("[{at}] {} moved to [0]", param_label(shown_key)),
-            None => "the title's [0]: no live binding with a key the icon movie has (the pad's icon stays)".to_owned(),
+            Some(0) => format!("[0] already: {} ({what})", param_label(shown_key)),
+            Some(at) => format!("[{at}] {} moved to [0] ({what})", param_label(shown_key)),
+            None if icon => "the title's [0]: no live binding with a key the icon movie has (the pad's icon stays)".to_owned(),
+            None => "the title's [0]: no active binding and no live key/mouse binding".to_owned(),
         };
-        let lookup = ICON_LOOKUPS.iter().find(|&&(at, _)| at == caller).map_or("other", |&(_, what)| what);
+        let lookup = ICON_LOOKUPS.iter().find(|&&(at, _)| at == caller).map_or("gameplay", |&(_, what)| what);
         let bindings = if bindings.is_empty() { "none".to_owned() } else { bindings };
-        tracing::info!(
-            action = %name,
-            hash = format_args!("{hash:#010x}"),
-            id,
-            user,
-            lookup,
-            caller = format_args!("{:#x}", PREFERRED + caller),
-            bindings = %bindings,
-            shown = %shown,
-            frame = larp_gpu::frame::current(),
-            "prompt icons: the action's bindings (0x3d3f80, the record's list) -> the one 0x50c420 keeps for the icon (keyboard+mouse in use)"
-        );
+        if icon {
+            tracing::info!(
+                action = %name,
+                hash = format_args!("{hash:#010x}"),
+                id,
+                user,
+                lookup,
+                caller = format_args!("{:#x}", PREFERRED + caller),
+                bindings = %bindings,
+                shown = %shown,
+                frame = larp_gpu::frame::current(),
+                "prompt icons: the action's bindings (0x3d3f80, the record's list) -> the one 0x50c420 keeps for the icon (keyboard+mouse in use)"
+            );
+        } else {
+            tracing::info!(
+                action = %name,
+                hash = format_args!("{hash:#010x}"),
+                id,
+                user,
+                lookup,
+                caller = format_args!("{:#x}", PREFERRED + caller),
+                bindings = %bindings,
+                shown = %shown,
+                frame = larp_gpu::frame::current(),
+                "first binding: the action's bindings (0x3d3f80) -> the one 0x50c420 keeps for this caller (keyboard+mouse in use, LARP_FIRST_BINDING_KEYS)"
+            );
+        }
     }
     summary_if_due();
 }
@@ -1199,7 +1269,12 @@ struct Log {
     key_first_already: u64,
     key_moved_first: u64,
     no_key_binding: u64,
-    lookups_seen: HashSet<(u16, usize, u32)>,
+    /// The other callers' lookups ([`FIRST_BINDING_KEYS`]), those that moved
+    /// a binding to [0], and of those the active ones.
+    gameplay_lookups: u64,
+    moved_first: u64,
+    active_moved: u64,
+    lookups_seen: HashSet<(u16, usize, u32, bool)>,
 }
 
 static LOG: LazyLock<Mutex<Log>> = LazyLock::new(|| Mutex::new(Log::default()));
@@ -1320,7 +1395,7 @@ fn summary_if_due() {
         return;
     }
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
-    if log.walks == 0 && log.lookups == 0 {
+    if log.walks == 0 && log.lookups == 0 && log.gameplay_lookups == 0 {
         return;
     }
     let lines = log.seen.len();
@@ -1338,6 +1413,11 @@ fn summary_if_due() {
         std::mem::take(&mut log.key_moved_first),
         std::mem::take(&mut log.no_key_binding),
     );
+    let (gameplay_lookups, moved_first, active_moved) = (
+        std::mem::take(&mut log.gameplay_lookups),
+        std::mem::take(&mut log.moved_first),
+        std::mem::take(&mut log.active_moved),
+    );
     log.by_action.clear();
     drop(log);
     tracing::info!(
@@ -1351,6 +1431,10 @@ fn summary_if_due() {
         key_binding_first_already = key_first_already,
         key_binding_moved_first = key_moved_first,
         no_key_binding,
+        first_binding_keys = *FIRST_BINDING_KEYS,
+        gameplay_lookups,
+        moved_first,
+        active_moved,
         actions,
         lines_in_run = lines,
         device = match LAST_DEVICE.load(Ordering::Relaxed) {
@@ -1390,6 +1474,10 @@ fn bytes_match(base: usize, rva: usize, expected: &[u8]) -> bool {
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
     if !larp_game::prompts::native_requested() {
+        return;
+    }
+    if crate::input_gates::pad_only() {
+        tracing::info!("prompt icons: Input mode Gamepad (LARP_CONTROLS=pad): the prompts keep the title's icons");
         return;
     }
     let checks: [(&str, usize, &[u8]); 6] = [

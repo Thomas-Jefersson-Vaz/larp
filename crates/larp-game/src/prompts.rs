@@ -319,8 +319,20 @@ pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
+/// The bound keys name a control by its preferred key when bound
+/// ([`PREFERRED_KEYS`]); set with the native keyboard on.
+static PREFERRED: OnceLock<()> = OnceLock::new();
+
+/// Has the key caps show a control's preferred key first when it is among
+/// its bound keys ([`PREFERRED_KEYS`]: A names Enter). The caller turns it
+/// on with the native keyboard (`LARP_NATIVE_KBM`); off, the first bound key
+/// as before.
+pub fn use_preferred_keys() {
+    let _ = PREFERRED.set(());
+}
+
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls, mouse_icons())
+    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls, mouse_icons(), PREFERRED.get().is_some())
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
@@ -335,6 +347,7 @@ fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
     mouse_icons: bool,
+    preferred: bool,
 ) -> Option<Vec<&'static str>> {
     use PadControl as C;
     if bound.is_some() && mouse_icons && controls == [C::Left, C::Right] {
@@ -345,15 +358,27 @@ fn labels_for(
         .iter()
         .map(|&control| match bound {
             Some(bound) => {
-                let mut keys = bound
+                let keys = || {
+                    bound
+                        .iter()
+                        .filter(move |(bound_to, _)| *bound_to == control)
+                        .flat_map(|(_, keys)| keys.iter().copied())
+                };
+                // The preferred key first when bound ([`PREFERRED_KEYS`]: A
+                // names Enter rather than Shift, which the bindings list before
+                // it), with the native keyboard; without it, as before.
+                let preferred = PREFERRED_KEYS
                     .iter()
-                    .filter(move |(bound_to, _)| *bound_to == control)
-                    .flat_map(|(_, keys)| keys.iter().copied());
+                    .filter(|_| preferred)
+                    .filter(|&&(wanted, key)| wanted == control && keys().any(|bound| bound == key))
+                    .map(|&(_, key)| key);
                 let moved = matches!(
                     control,
                     C::RightStickUp | C::RightStickDown | C::RightStickLeft | C::RightStickRight
                 );
-                keys.find_map(label)
+                preferred
+                    .chain(keys())
+                    .find_map(label)
                     .or_else(|| (mouse_icons && moved).then_some(MOVE_LABEL))
             }
             None => label(fallback_key(control)),
@@ -641,7 +666,8 @@ fn key_param(virtual_key: u8) -> u32 {
     }
 }
 
-/// The key a control's fallback icon shows first when it is among the
+/// The key a control shows first (its key cap with the native keyboard,
+/// [`use_preferred_keys`]; its native fallback icon) when it is among the
 /// control's bound keys: A confirms, so it names Enter rather than Shift
 /// (sprint), which the bindings list before it.
 const PREFERRED_KEYS: &[(PadControl, u8)] = &[(PadControl::A, VK_RETURN)];
@@ -1625,24 +1651,29 @@ mod tests {
             (PadControl::X, vec![0x20]),
             (PadControl::Y, vec![b'5']),
         ];
-        assert_eq!(labels_for(Some(&bound), &[PadControl::A], true), Some(vec!["Shift"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::A], false), Some(vec!["Shift"]));
+        // With the native keyboard A names Enter, its preferred key, though
+        // Shift comes first; without it the first bound key, as before.
+        assert_eq!(labels_for(Some(&bound), &[PadControl::A], true, true), Some(vec!["\u{21B5}"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::A], false, true), Some(vec!["\u{21B5}"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::A], true, false), Some(vec!["Shift"]));
+        let shift_only = vec![(PadControl::A, vec![0x10])];
+        assert_eq!(labels_for(Some(&shift_only), &[PadControl::A], true, true), Some(vec!["Shift"]));
         // The left mouse button: its picture, or its name without pictures.
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger], true), Some(vec!["\u{E100}"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger], false), Some(vec!["LMB"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y], true), Some(vec!["Space", "5"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger], true, false), Some(vec!["\u{E100}"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger], false, false), Some(vec!["LMB"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y], true, false), Some(vec!["Space", "5"]));
         // Not bound (the right stick is the mouse): the mouse moved, once for
         // all four directions; without pictures the gamepad picture stays.
         let look = [PadControl::RightStickUp, PadControl::RightStickLeft, PadControl::RightStickDown, PadControl::RightStickRight];
-        assert_eq!(labels_for(Some(&bound), &look, true), Some(vec!["\u{E108}"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp], false), None);
+        assert_eq!(labels_for(Some(&bound), &look, true, false), Some(vec!["\u{E108}"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp], false, false), None);
         // The pad's left and right together are the wheel.
         let sides = vec![(PadControl::Left, vec![0x25]), (PadControl::Right, vec![0x27])];
-        assert_eq!(labels_for(Some(&sides), &[PadControl::Left, PadControl::Right], true), Some(vec!["\u{E107}"]));
-        assert_eq!(labels_for(Some(&sides), &[PadControl::Left, PadControl::Right], false), Some(vec!["\u{2190}", "\u{2192}"]));
+        assert_eq!(labels_for(Some(&sides), &[PadControl::Left, PadControl::Right], true, false), Some(vec!["\u{E107}"]));
+        assert_eq!(labels_for(Some(&sides), &[PadControl::Left, PadControl::Right], false, false), Some(vec!["\u{2190}", "\u{2192}"]));
         // Without bindings, the stand-in pad's keys.
-        assert_eq!(labels_for(None, &[PadControl::A], true), Some(vec!["\u{21B5}"]));
-        assert_eq!(labels_for(None, &[PadControl::RightStickUp], true), Some(vec!["I"]));
+        assert_eq!(labels_for(None, &[PadControl::A], true, false), Some(vec!["\u{21B5}"]));
+        assert_eq!(labels_for(None, &[PadControl::RightStickUp], true, false), Some(vec!["I"]));
         // Every mouse label has a picture.
         for key in [0x01, 0x02, 0x04, 0x05, 0x06, super::WHEEL_UP_KEY, super::WHEEL_DOWN_KEY] {
             let shown = super::key_label_with(key, true).unwrap();

@@ -2506,6 +2506,7 @@ pub fn handle_window_message(
             } else if !is_repeat
                 && !menu_open
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
+                && upstream_hotkey_on(wparam, crate::keymap::pad_keys_off())
             {
                 if wparam == 0x74 /* VK_F5 */ {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
@@ -2905,6 +2906,16 @@ fn apply_flight_overrides(
     }
 }
 
+/// Upstream's window hotkeys (F5 force on-foot, F6 capture, F8 auto-center,
+/// `[` / `]` sensitivity) that still act. With the keys reaching the title's
+/// mapper by action (`crate::keymap`) F6 (photo mode) and `[` / `]` (the
+/// sniper zoom) are the title's own keys in the key table, and F5 only steers
+/// the virtual pad's keyboard driving: those stay with the title, so no key
+/// does two things. F8 (the auto-center hook, no key of the table) stays.
+fn upstream_hotkey_on(vk: usize, native_keys: bool) -> bool {
+    !(native_keys && matches!(vk, 0x74 /* F5 */ | 0x75 /* F6 */ | 0xDB /* [ */ | 0xDD /* ] */))
+}
+
 /// Of a key axis and a mouse axis, the one pushed further.
 fn stronger(key: f32, mouse: f32) -> f32 {
     if mouse.abs() > key.abs() { mouse } else { key }
@@ -2957,7 +2968,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         crate::vehicle::Seat::None
     };
     let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
-    let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
+    // With the keys by action the pilot-seat flight keys (upstream #1458)
+    // stand down too: the title's own aircraft controls get those keys.
+    let flying = !native_keys && cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     // With the native mouse (the mapper gets MOUSE_X/Y) the virtual-pad mouse paths stay off.
     let flight_mouse = flying && captured && !map_open && !native_mouse && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
@@ -3688,6 +3701,15 @@ mod tests {
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
         assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+    }
+
+    #[test]
+    fn native_keys_leave_the_titles_hotkeys_alone() {
+        for vk in [0x74, 0x75, 0xDB, 0xDD] {
+            assert!(super::upstream_hotkey_on(vk, false));
+            assert!(!super::upstream_hotkey_on(vk, true));
+        }
+        assert!(super::upstream_hotkey_on(0x77, true));
     }
 
     #[test]
