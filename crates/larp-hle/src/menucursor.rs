@@ -161,14 +161,17 @@ const SUMMARY_EVERY_US: u64 = 5_000_000;
 /// The title counts as reading the cursor while it did this recently.
 const CURSOR_READ_FRESH_US: u64 = 300_000;
 
-static PROBE_ON: LazyLock<bool> = LazyLock::new(|| larp_core::switch::on("LARP_CURSOR_PROBE"));
-static MENU_ON: LazyLock<bool> = LazyLock::new(|| larp_core::switch::on("LARP_MENU_CURSOR"));
+// None of it with upstream's Input mode Gamepad (`crate::input_gates::pad_only`).
+static PROBE_ON: LazyLock<bool> =
+    LazyLock::new(|| larp_core::switch::on("LARP_CURSOR_PROBE") && !crate::input_gates::pad_only());
+static MENU_ON: LazyLock<bool> =
+    LazyLock::new(|| larp_core::switch::on("LARP_MENU_CURSOR") && !crate::input_gates::pad_only());
 /// `LARP_MENU_CURSOR_DRAW`: the layer draws an arrow of its own over the
 /// picture (`larp_gpu::overlay`) where the mouse is, while it is let go and
 /// the `F10` menu or a screen with the cursor actions is open. On by
 /// default with `LARP_MENU_CURSOR=1`; `0` / `1` say otherwise.
 static DRAW_ON: LazyLock<bool> =
-    LazyLock::new(|| larp_core::switch::tri("LARP_MENU_CURSOR_DRAW").unwrap_or(*MENU_ON));
+    LazyLock::new(|| !crate::input_gates::pad_only() && larp_core::switch::tri("LARP_MENU_CURSOR_DRAW").unwrap_or(*MENU_ON));
 /// What [`watch_state`] saw last: the mouse is wanted let go (menu / `F10`).
 static WANT_FREE: AtomicBool = AtomicBool::new(false);
 

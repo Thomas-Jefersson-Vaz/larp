@@ -93,8 +93,11 @@ static WRITTEN: AtomicU32 = AtomicU32::new(0);
 static WRITES: AtomicU64 = AtomicU64::new(0);
 static ECHOES: AtomicU64 = AtomicU64::new(0);
 
-static WANTED: LazyLock<bool> =
-    LazyLock::new(|| larp_core::switch::tri("LARP_LAST_INPUT").unwrap_or_else(crate::nativekbm::requested));
+static WANTED: LazyLock<bool> = LazyLock::new(|| {
+    // Upstream's Input mode Gamepad: the pad is the only device (`crate::input_gates::pad_only`).
+    !crate::input_gates::pad_only()
+        && larp_core::switch::tri("LARP_LAST_INPUT").unwrap_or_else(crate::nativekbm::requested)
+});
 
 fn base() -> usize {
     BASE.load(Ordering::Acquire)
@@ -175,14 +178,23 @@ fn write(value: u32, why: &'static str) {
     }
 }
 
-/// No host pad at start: the keyboard+mouse device once attached, while the
-/// title's last input is still its "none".
+/// The start: the keyboard+mouse device once attached, while the title's
+/// last input is still its "none", unless a host pad has just been used.
+/// A host pad merely connected (an idle XInput pad, a receiver, a virtual
+/// pad) does not keep the pad: the title draws the first screen's prompts
+/// once, at its build, and does not ask again when the device in use changes
+/// on that screen. A real press of the pad switches to it as before
+/// ([`listener_hook`]).
 pub(crate) fn start_on_keyboard() {
     if !ACTIVE.load(Ordering::Relaxed) || STARTED.load(Ordering::Relaxed) {
         return;
     }
-    if HOST_PAD.load(Ordering::Relaxed) {
+    if start_keeps_pad(HOST_PAD.load(Ordering::Relaxed), crate::modules::gameinput::host_pad_recent()) {
         STARTED.store(true, Ordering::Relaxed);
+        tracing::info!(
+            frame = larp_gpu::frame::current(),
+            "last input: the start stays the title's pad (a host pad pressed something in the last 0.3 s)"
+        );
         return;
     }
     if !crate::input_state::keyboard_attached() {
@@ -195,8 +207,19 @@ pub(crate) fn start_on_keyboard() {
         return;
     }
     if read_u32(LAST_INPUT) == NONE {
-        write((CURSOR_X << 8) | device, "no host pad at start: the keyboard and mouse (as the engine's PC version without a pad)");
+        let why = if HOST_PAD.load(Ordering::Relaxed) {
+            "a host pad is connected but not in use at start: the keyboard and mouse (as the engine's PC version until the pad is pressed)"
+        } else {
+            "no host pad at start: the keyboard and mouse (as the engine's PC version without a pad)"
+        };
+        write((CURSOR_X << 8) | device, why);
     }
+}
+
+/// The start keeps the title's pad only when a host pad is connected and
+/// pressed something in the last 0.3 s (connected alone is not "in use").
+fn start_keeps_pad(host_pad_connected: bool, host_pad_recent: bool) -> bool {
+    host_pad_connected && host_pad_recent
 }
 
 type ListenerFn = unsafe extern "C" fn(usize, *const u32);
@@ -291,14 +314,23 @@ pub unsafe fn install(base: usize) {
     tracing::info!(
         listener = format_args!("{:#x}", PREFERRED + LISTENER),
         host_pad,
-        start = if host_pad { "the title's (a host pad is connected)" } else { "the keyboard and mouse once the device is attached" },
+        start = if host_pad { "the keyboard and mouse once the device is attached, unless the host pad is pressed by then (a host pad is connected)" } else { "the keyboard and mouse once the device is attached" },
         "last input: hook placed: the last device with real input becomes the title's device in use ([0x9ab14c0])"
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::real;
+    use super::{real, start_keeps_pad};
+
+    /// A connected host pad keeps the pad at start only if it was just used.
+    #[test]
+    fn a_connected_idle_host_pad_starts_on_the_keyboard() {
+        assert!(!start_keeps_pad(false, false));
+        assert!(!start_keeps_pad(true, false));
+        assert!(start_keeps_pad(true, true));
+        assert!(!start_keeps_pad(false, true));
+    }
 
     #[test]
     fn presses_moves_and_sticks_past_half_way_are_real_input() {

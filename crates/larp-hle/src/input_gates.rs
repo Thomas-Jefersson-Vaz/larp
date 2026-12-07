@@ -29,6 +29,15 @@
 //!   `LARP_NATIVE_MOUSE_LOOK`; off unless `LARP_NATIVE_FLIGHT_MOUSE=1` (off, the
 //!   mouse turns the camera there too, as before).
 //!
+//! Upstream's Input mode (`F10` -> Controls -> Input mode, kept in the menu
+//! file and given at the start as `LARP_CONTROLS`): with Gamepad
+//! (`LARP_CONTROLS=pad`, [`pad_only`]) the layer takes no keyboard or mouse,
+//! and every switch here is off as a whole (with a warning per switch asked
+//! for), as are the other modules of the path that read the keyboard or the
+//! mouse (`crate::menucursor`, `crate::menupointer`, `crate::keymapscreen`,
+//! `crate::lastinput`, `crate::prompticons`). Auto and Keyboard & Mouse leave
+//! the switches as asked.
+//!
 //! A switch asked for without what it needs is off as a whole, with a
 //! warning naming what is missing. All off is the upstream layer.
 //!
@@ -54,6 +63,8 @@ pub struct Asked {
     pub mouse_camera_direct: bool,
     /// `LARP_NATIVE_FLIGHT_MOUSE`; `None`: unset (off).
     pub flight_mouse: Option<bool>,
+    /// Upstream's Input mode is Gamepad (`LARP_CONTROLS=pad`): all off.
+    pub pad_only: bool,
 }
 
 /// What is on, every dependency met.
@@ -93,6 +104,21 @@ pub fn resolve(asked: &Asked) -> (Gates, Vec<String>) {
         }
         wanted
     };
+    if asked.pad_only {
+        for (name, wanted) in [
+            ("LARP_NATIVE_KBM", asked.kbm),
+            ("LARP_NATIVE_KBM_MOUSE", asked.kbm_mouse == Some(true)),
+            ("LARP_NATIVE_KEYMAP", asked.keymap),
+            ("LARP_NATIVE_MOUSE_LOOK", asked.mouse_look),
+            ("LARP_MENU_MAPPINGS", asked.menu_mappings),
+            ("LARP_NATIVE_FLIGHT_MOUSE", asked.flight_mouse == Some(true)),
+        ] {
+            if wanted {
+                warnings.push(format!("{name}=1 with Input mode Gamepad (LARP_CONTROLS=pad): {name} off as a whole"));
+            }
+        }
+        return (Gates::default(), warnings);
+    }
     let kbm = asked.kbm;
     let keymap = needs("LARP_NATIVE_KEYMAP", asked.keymap, &[("LARP_NATIVE_KBM=1", kbm)]);
     let kbm_mouse = match asked.kbm_mouse {
@@ -134,6 +160,13 @@ pub fn pad_keys_off(keymap: bool, injected: bool, attached: bool, legacy: bool) 
     keymap && injected && attached && !legacy
 }
 
+/// Upstream's Input mode is Gamepad (`LARP_CONTROLS=pad`, or the menu's
+/// Input mode): the layer takes no keyboard or mouse.
+pub fn pad_only() -> bool {
+    use crate::modules::gameinput::mouse::{ControlsMode, controls_mode};
+    controls_mode() == ControlsMode::Pad
+}
+
 /// The environment's switches.
 pub fn asked_from_env() -> Asked {
     Asked {
@@ -144,6 +177,7 @@ pub fn asked_from_env() -> Asked {
         menu_mappings: on("LARP_MENU_MAPPINGS"),
         mouse_camera_direct: crate::mousehook::direct_camera_asked(on("LARP_NATIVE_MOUSE_LOOK")),
         flight_mouse: tri("LARP_NATIVE_FLIGHT_MOUSE"),
+        pad_only: pad_only(),
     }
 }
 
@@ -160,6 +194,7 @@ static GATES: LazyLock<Gates> = LazyLock::new(|| {
         menu_mappings = gates.menu_mappings,
         mouse_look = gates.mouse_look,
         flight_mouse = gates.flight_mouse,
+        pad_only = asked.pad_only,
         turned_off = warnings.len(),
         "input gates: the native input path's switches, resolved together (a switch without what it needs is off as a whole)"
     );
@@ -193,6 +228,7 @@ mod tests {
                             kbm_mouse,
                             mouse_camera_direct,
                             flight_mouse,
+                            pad_only: false,
                         });
                     }
                 }
@@ -232,6 +268,7 @@ mod tests {
                 menu_mappings: g.menu_mappings,
                 mouse_camera_direct: asked.mouse_camera_direct,
                 flight_mouse: Some(g.flight_mouse),
+                pad_only: false,
             };
             assert_eq!(resolve(&again), (g, Vec::new()), "{asked:?}");
         }
@@ -263,6 +300,7 @@ mod tests {
             menu_mappings: true,
             mouse_camera_direct: false,
             flight_mouse: None,
+            pad_only: false,
         });
         assert!(warnings.is_empty());
         assert_eq!(
@@ -290,6 +328,7 @@ mod tests {
             menu_mappings: true,
             mouse_camera_direct: false,
             flight_mouse: Some(false),
+            pad_only: false,
         };
         let (g, warnings) = resolve(&whole);
         assert!(g.mouse_look && !g.flight_mouse && warnings.is_empty());
@@ -318,6 +357,24 @@ mod tests {
             if !g.keymap {
                 assert!(!pad_keys_off(g.keymap, true, true, false), "{asked:?}");
             }
+        }
+    }
+
+    /// Input mode Gamepad: nothing of the path is on, whatever is asked, and
+    /// each switch asked for says so.
+    #[test]
+    fn input_mode_gamepad_turns_the_whole_path_off() {
+        for asked in every_asked() {
+            let asked = Asked { pad_only: true, ..asked };
+            let (g, warnings) = resolve(&asked);
+            assert!(g.all_off() && !g.menumappings_hooks(), "{asked:?}");
+            let named = usize::from(asked.kbm)
+                + usize::from(asked.kbm_mouse == Some(true))
+                + usize::from(asked.keymap)
+                + usize::from(asked.mouse_look)
+                + usize::from(asked.menu_mappings)
+                + usize::from(asked.flight_mouse == Some(true));
+            assert_eq!(warnings.len(), named, "{asked:?} {warnings:?}");
         }
     }
 }
