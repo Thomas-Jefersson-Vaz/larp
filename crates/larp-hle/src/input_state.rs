@@ -12,6 +12,7 @@
 //!   the cursor over the client area, the buttons, the wheel, the focus.
 //! - The menus: the cursor mappings are live (`crate::menumappings`).
 //! - The mouse axes' gain (`LARP_MINIGAME_MOUSE_GAIN`).
+//! - The player's state (`crate::playerstate`): its bits and their names.
 //!
 //! Nothing here reads the title's memory or calls the title.
 
@@ -426,6 +427,71 @@ pub(crate) fn minigame_mouse_gain() -> f32 {
             .map_or(1.0, |g| g.clamp(0.1, 50.0))
     });
     *GAIN
+}
+
+// ---------------------------------------------------------------------------
+// The player's state (`crate::playerstate`).
+// ---------------------------------------------------------------------------
+
+/// The last state's bits (0: off or not read yet).
+static PLAYER_BITS: AtomicU32 = AtomicU32::new(0);
+
+/// In play: no front end, pause or map, and a local player.
+pub const PLAY: u32 = 1 << 0;
+/// A weapon chosen for the main hand (A), and it is one (not unarmed).
+pub const ARMED: u32 = 1 << 1;
+/// The second item of the main hand (B) is a weapon.
+pub const HELD: u32 = 1 << 2;
+/// A hand holds a weapon now (component 0x4b).
+pub const IN_HAND: u32 = 1 << 3;
+pub const DRIVEBY: u32 = 1 << 4;
+pub const AIMING: u32 = 1 << 5;
+pub const SWIMMING: u32 = 1 << 6;
+pub const UNDERWATER: u32 = 1 << 7;
+pub const FALLING: u32 = 1 << 8;
+pub const CLIMBING: u32 = 1 << 9;
+pub const DIVING: u32 = 1 << 10;
+pub const SHOOTING: u32 = 1 << 11;
+pub const RAGDOLL: u32 = 1 << 12;
+
+const STATE_NAMES: [(u32, &str); 13] = [
+    (PLAY, "play"),
+    (ARMED, "armed"),
+    (HELD, "held"),
+    (IN_HAND, "in_hand"),
+    (DRIVEBY, "driveby"),
+    (AIMING, "aiming"),
+    (SWIMMING, "swimming"),
+    (UNDERWATER, "underwater"),
+    (FALLING, "falling"),
+    (CLIMBING, "climbing"),
+    (DIVING, "diving"),
+    (SHOOTING, "shooting"),
+    (RAGDOLL, "ragdoll"),
+];
+
+/// The player's state bits as `crate::playerstate` read them last (0: off
+/// or not read yet).
+pub fn player_bits() -> u32 {
+    PLAYER_BITS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_player_bits(bits: u32) {
+    PLAYER_BITS.store(bits, Ordering::Relaxed);
+}
+
+/// The bits' names, `|`-joined (`-` for none).
+pub fn bits_text(bits: u32) -> String {
+    let names: Vec<&str> = STATE_NAMES
+        .iter()
+        .filter(|(b, _)| bits & b != 0)
+        .map(|(_, n)| *n)
+        .collect();
+    if names.is_empty() {
+        "-".to_owned()
+    } else {
+        names.join("|")
+    }
 }
 
 #[cfg(test)]

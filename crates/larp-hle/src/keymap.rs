@@ -56,6 +56,25 @@
 //! contexts on now ([`route_param`]), else the key, and the release goes
 //! where the press went ([`RouteMemory`]). The remapping screen and the
 //! prompts still show the key (`larp_game::prompts::set_key_alias`).
+//!
+//! Routes by prompt ("F starts the door's lockpick, F enters the
+//! car"): column 16 (route by prompt) = `KEY:MARKER` gives the binding's slot of
+//! that key an EXCLUSIVE alias (only this action is on it). At the key's
+//! press, when exactly one action with such a route has a prompt on screen
+//! whose text has its marker (built by the title in the last
+//! [`PROMPT_WINDOW_US`], `crate::promptroute` notes it, [`note_prompt`]),
+//! the key goes as that action's alias; with none or two, the key goes as
+//! itself (the table's own action: entering the vehicle) or by its context
+//! route. Declared rule by rule in the table.
+//!
+//! Routes by the player's state ("armed, the right button always
+//! aims in the car; unarmed, it interacts"): column 15 (route) =
+//! `[KEY:][!]state:NAME[;contexts]` ([`StateRoute`]; `armed` = the weapon
+//! chosen for the main hand, `crate::playerstate`, read at each mapper
+//! update while such a route exists). Only the named key of the binding is
+//! routed; its alias is EXCLUSIVE (as a prompt route's). At the press the
+//! first state route that holds (state and contexts) wins over the prompt
+//! and context routes. Declared in the table.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -121,14 +140,69 @@ impl Dir {
 pub struct Route {
     pub not: bool,
     pub contexts: Vec<u32>,
+    /// A route by prompt: the action whose prompt on screen picks the alias
+    /// (the contexts are then empty and unused).
+    pub prompt: Option<u32>,
+    /// A route by the player's state (`crate::playerstate`): its contexts,
+    /// when there are any, must hold too.
+    pub state: Option<StateRoute>,
 }
 
+/// The state part of a route (column 15 `[KEY:][!]state:NAME[;contexts]`,
+/// "armed, the right button aims in the car; unarmed, it interacts").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateRoute {
+    /// The name in the table (`armed`).
+    pub name: &'static str,
+    /// Its bit of `crate::playerstate::bits`.
+    pub bit: u32,
+    /// `!state:...`: the bit off.
+    pub not: bool,
+    /// `KEY:state:...`: only that key of the binding is routed (the
+    /// binding's other key stays everywhere: the d-pad's up arrow
+    /// interacts armed or not).
+    pub key: Option<u32>,
+}
+
+/// The states a route can name, and their bits.
+const STATE_NAMES: [(&str, u32); 1] = [("armed", crate::input_state::ARMED)];
+
 impl Route {
-    /// `579FFAC8`, `!579FFAC8`, `A,B` (hashes in hex); `None` for empty or
-    /// malformed.
+    /// `579FFAC8`, `!579FFAC8`, `A,B` (hashes in hex); a state route (see
+    /// [`StateRoute`]); `None` for empty or malformed.
     fn parse(text: &str) -> Option<Route> {
-        let (not, contexts) = parse_contexts(text.trim());
-        (!contexts.is_empty()).then_some(Route { not, contexts })
+        let t = text.trim();
+        if t.contains("state:") {
+            return Route::parse_state(t);
+        }
+        let (not, contexts) = parse_contexts(t);
+        (!contexts.is_empty()).then_some(Route { not, contexts, prompt: None, state: None })
+    }
+
+    /// `[KEY:][!]state:NAME[;[!]HASH,HASH]`.
+    fn parse_state(t: &str) -> Option<Route> {
+        let at = t.find("state:")?;
+        let (head, tail) = t.split_at(at);
+        let (head, not) = match head.strip_suffix('!') {
+            Some(h) => (h, true),
+            None => (head, false),
+        };
+        let key = match head {
+            "" => None,
+            h => Some(parse_key(h.strip_suffix(':')?)?),
+        };
+        let rest = &tail["state:".len()..];
+        let (name, contexts) = match rest.split_once(';') {
+            Some((n, c)) => (n, Some(parse_contexts(c))),
+            None => (rest, None),
+        };
+        let &(name, bit) = STATE_NAMES.iter().find(|(n, _)| *n == name.trim())?;
+        let (ctx_not, contexts) = match contexts {
+            Some((_, list)) if list.is_empty() => return None,
+            Some(c) => c,
+            None => (false, Vec::new()),
+        };
+        Some(Route { not: ctx_not, contexts, prompt: None, state: Some(StateRoute { name, bit, not, key }) })
     }
 
     /// Whether the route holds with these contexts on (none known: none on,
@@ -137,9 +211,33 @@ impl Route {
         self.contexts.iter().any(|c| on.contains(c)) != self.not
     }
 
+    /// A state route holds with these contexts on and the player's state
+    /// `bits` (its contexts, if any, and its bit on or, `!`, off).
+    pub(crate) fn holds_state(&self, on: &[u32], bits: u32) -> bool {
+        let Some(s) = self.state else {
+            return false;
+        };
+        (self.contexts.is_empty() || self.holds(on)) && ((bits & s.bit != 0) != s.not)
+    }
+
+    /// The route is for `key` (a state route may name one key of the binding).
+    pub(crate) fn applies_to(&self, key: u32) -> bool {
+        self.state.and_then(|s| s.key).is_none_or(|k| k == key)
+    }
+
     pub(crate) fn text(&self) -> String {
+        if let Some(action) = self.prompt {
+            return format!("prompt:{action:08X}");
+        }
         let list = self.contexts.iter().map(|c| format!("{c:08X}")).collect::<Vec<_>>().join(",");
-        if self.not { format!("!{list}") } else { list }
+        let list = if self.not { format!("!{list}") } else { list };
+        let Some(s) = self.state else {
+            return list;
+        };
+        let key = s.key.map_or_else(String::new, |k| format!("{}:", key_name(k)));
+        let not = if s.not { "!" } else { "" };
+        let ctx = if self.contexts.is_empty() { String::new() } else { format!(";{list}") };
+        format!("{key}{not}state:{}{ctx}", s.name)
     }
 }
 
@@ -198,6 +296,9 @@ pub struct Binding {
     pub buttons: Vec<String>,
     /// The route of the binding's keys (column 15 (route)); `None`: everywhere.
     pub route: Option<Route>,
+    /// The route by prompt (column 16 (route by prompt), `KEY:MARKER`): that key's
+    /// slot goes only by the action's prompt on screen with the marker.
+    pub prompt_route: Option<(u32, String)>,
     /// The text the title drew with the action in a prompt (12th column): the display name of an action
     /// without an `INPUT_*` name; empty if none.
     pub prompt_name: String,
@@ -323,17 +424,127 @@ fn alias_for(key: u32, route: &Route) -> Option<u32> {
 
 /// Gives the aliases of every routed key of `bindings` (before planning or
 /// checking: an unrouted binding of a routed key goes on its context
-/// aliases too).
+/// aliases too) and notes the prompt routes' actions and markers.
 fn register_routes(bindings: &[Binding]) {
     for b in bindings {
         if let Some(r) = &b.route {
-            for &k in b.keys.iter().flatten() {
+            for &k in b.keys.iter().flatten().filter(|&&k| r.applies_to(k)) {
                 alias_for(k, r);
+            }
+        }
+        if let Some((key, rule)) = &b.prompt_route {
+            alias_for(*key, &prompt_route_of(b.action_hash));
+            // `MARKER@MS`: the rule's own window (a prompt the title rebuilds
+            // less often than "Arrombar"); without it, the common window.
+            let (marker, window) = match rule.split_once('@') {
+                Some((m, ms)) => (m.trim(), ms.trim().parse::<u64>().ok().map(|ms| ms * 1000)),
+                None => (rule.as_str(), None),
+            };
+            PROMPT_RULES.lock().unwrap_or_else(|e| e.into_inner()).insert(b.action_hash, marker.to_owned());
+            let mut own_windows = PROMPT_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+            match window {
+                Some(w) => own_windows.insert(b.action_hash, w),
+                None => own_windows.remove(&b.action_hash),
+            };
+        }
+    }
+}
+
+fn prompt_route_of(action: u32) -> Route {
+    Route { not: false, contexts: Vec::new(), prompt: Some(action), state: None }
+}
+
+// ---------------------------------------------------------------------------
+// Routes by prompt: the prompts on screen.
+// ---------------------------------------------------------------------------
+
+/// A prompt counts as on screen when the title built it this recently (it
+/// rebuilds a shown prompt many times a second: 0x47496305 "Arrombar" 11-29
+/// times a second). `LARP_PROMPT_ROUTE_MS` changes it.
+pub(crate) const PROMPT_WINDOW_US: u64 = 250_000;
+static PROMPT_WINDOW: LazyLock<u64> = LazyLock::new(|| {
+    std::env::var("LARP_PROMPT_ROUTE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(PROMPT_WINDOW_US, |ms| ms * 1000)
+});
+/// The actions with a route by prompt and the marker their prompt's text must have.
+static PROMPT_RULES: LazyLock<Mutex<HashMap<u32, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// When each of those actions' prompt (with the marker) was last built.
+static PROMPTS_SEEN: LazyLock<Mutex<HashMap<u32, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The rules with a window of their own (column 16 `KEY:MARKER@MS`, µs).
+static PROMPT_WINDOWS: LazyLock<Mutex<HashMap<u32, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The largest gap seen between two builds of each watched prompt while it
+/// stayed on screen (gaps under 2 s), for sizing the windows; logged when it grows.
+static PROMPT_GAP_MAX: LazyLock<Mutex<HashMap<u32, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static PROMPT_GAP_LINES: AtomicU32 = AtomicU32::new(0);
+const PROMPT_GAP_LINES_MAX: u32 = 40;
+
+/// How long after its last build `action`'s prompt still counts as on
+/// screen: its rule's own window, else the common one.
+pub(crate) fn prompt_window(action: u32) -> u64 {
+    PROMPT_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).get(&action).copied().unwrap_or(*PROMPT_WINDOW)
+}
+
+fn now_us() -> u64 {
+    static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    u64::try_from(START.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Some action of the table has a route by prompt (`crate::promptroute`
+/// then notes the prompts).
+pub(crate) fn prompt_routes_wanted() -> bool {
+    requested() && table().bindings.iter().any(|b| b.prompt_route.is_some())
+}
+
+/// Some binding of the table has a route by the player's state
+/// (`crate::playerstate` then reads the state at each mapper update).
+pub(crate) fn state_routes_wanted() -> bool {
+    requested() && table().bindings.iter().any(|b| b.route.as_ref().is_some_and(|r| r.state.is_some()))
+}
+
+/// The prompt builder gave this action's token: a watched action (cheap check first).
+pub(crate) fn prompt_watched(action: u32) -> bool {
+    PROMPT_RULES.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&action)
+}
+
+/// The title built a prompt of `action` with this text (`crate::promptroute`):
+/// with the rule's marker in it, the prompt is on screen now.
+pub(crate) fn note_prompt(action: u32, text: &str) {
+    let ok = PROMPT_RULES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&action)
+        .is_some_and(|marker| marker.is_empty() || text.contains(marker.as_str()));
+    if ok {
+        let now = now_us();
+        let before = PROMPTS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(action, now);
+        if let Some(gap) = before.map(|at| now.saturating_sub(at)).filter(|&g| g < 2_000_000) {
+            let mut max = PROMPT_GAP_MAX.lock().unwrap_or_else(|e| e.into_inner());
+            let largest = max.entry(action).or_insert(0);
+            if gap > *largest {
+                *largest = gap;
+                if PROMPT_GAP_LINES.fetch_add(1, Ordering::Relaxed) < PROMPT_GAP_LINES_MAX {
+                    tracing::info!(
+                        action = format_args!("{action:#010x}"),
+                        gap_ms = gap / 1000,
+                        window_ms = prompt_window(action) / 1000,
+                        "keymap: route by prompt: the largest gap so far between two builds of the prompt on screen"
+                    );
+                }
             }
         }
     }
 }
 
+/// The watched prompts and how long ago each was built (µs).
+pub(crate) fn prompts_seen() -> Vec<(u32, u64)> {
+    let now = now_us();
+    PROMPTS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(&a, &at)| (a, now.saturating_sub(at))).collect()
+}
+
+static PROMPT_ROUTE_LINES: AtomicU32 = AtomicU32::new(0);
+const PROMPT_ROUTE_LINES_MAX: u32 = 40;
 
 /// The aliases of a key with their routes, in the order given (the first
 /// route that holds wins at a press).
@@ -357,17 +568,78 @@ pub(crate) fn has_routes(key: u32) -> bool {
     ALIASES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(k, _, _)| *k == key)
 }
 
+/// [`route_param_with`] with the player's state now (`crate::playerstate`,
+/// read at each mapper update when a state route exists).
+pub(crate) fn route_param(key: u32, on: &[u32], prompts: &[(u32, u64)]) -> u32 {
+    route_param_with(key, on, prompts, crate::input_state::player_bits())
+}
+
+static STATE_ROUTE_LINES: AtomicU32 = AtomicU32::new(0);
+const STATE_ROUTE_LINES_MAX: u32 = 40;
+
 /// The parameter a press of `key` goes to the mapper as: the alias of the
-/// first of its context routes that holds with the contexts `on`, else the
-/// key.
-pub(crate) fn route_param(key: u32, on: &[u32]) -> u32 {
-    aliases_of_key(key).into_iter().find(|(_, r)| r.holds(on)).map_or(key, |(alias, _)| alias)
+/// first of its state routes that holds with the contexts `on` and the
+/// player's state `bits` (armed always aims, even with a prompt on
+/// screen), else the alias of the only action of its routes by prompt with
+/// a prompt on screen (`prompts`: action, µs since built; none or two: no
+/// prompt route), else the alias of the first of its context routes that
+/// holds with the contexts `on`, else the key.
+pub(crate) fn route_param_with(key: u32, on: &[u32], prompts: &[(u32, u64)], bits: u32) -> u32 {
+    let aliases = aliases_of_key(key);
+    if let Some((alias, r)) = aliases.iter().find(|(_, r)| r.holds_state(on, bits)) {
+        if STATE_ROUTE_LINES.fetch_add(1, Ordering::Relaxed) < STATE_ROUTE_LINES_MAX {
+            tracing::info!(
+                "route by state: key={} -> {alias:#x} ({}; state {})",
+                key_name(key),
+                r.text(),
+                crate::input_state::bits_text(bits)
+            );
+        }
+        return *alias;
+    }
+    let shown: Vec<(u32, u32, u64)> = aliases
+        .iter()
+        .filter_map(|(alias, r)| {
+            let action = r.prompt?;
+            let window = prompt_window(action);
+            prompts.iter().find(|(a, ago)| *a == action && *ago <= window).map(|&(_, ago)| (*alias, action, ago))
+        })
+        .collect();
+    let logs = || PROMPT_ROUTE_LINES.fetch_add(1, Ordering::Relaxed) < PROMPT_ROUTE_LINES_MAX;
+    match shown.as_slice() {
+        &[(alias, action, ago)] => {
+            if logs() {
+                tracing::info!(
+                    "route by prompt: key={} -> action={} (prompt seen {} ms ago)",
+                    key_name(key),
+                    crate::actionnames::action_by_hash(action).map_or_else(|| format!("{action:#010x}"), str::to_owned),
+                    ago / 1000
+                );
+            }
+            return alias;
+        }
+        [_, _, ..] => {
+            if logs() {
+                tracing::info!(
+                    "route by prompt: key={} -> the table's own (prompts of {} actions on screen: {})",
+                    key_name(key),
+                    shown.len(),
+                    shown.iter().map(|(_, a, ago)| format!("{a:#010x} {} ms ago", ago / 1000)).collect::<Vec<_>>().join(", ")
+                );
+            }
+        }
+        [] => {}
+    }
+    aliases
+        .into_iter()
+        .find(|(_, r)| r.prompt.is_none() && r.state.is_none() && r.holds(on))
+        .map_or(key, |(alias, _)| alias)
 }
 
 /// The routed parameter of a binding's key (`None`: the key goes as itself):
-/// by its route.
+/// by prompt first, then by its route (context or state) if it is for that key.
 pub(crate) fn routed_param(b: &Binding, key: u32) -> Option<u32> {
-    b.route.as_ref().and_then(|r| alias_for(key, r))
+    prompt_param(b, key).or_else(|| b.route.as_ref().filter(|r| r.applies_to(key)).and_then(|r| alias_for(key, r)))
 }
 
 /// The parameter chosen at each key's press, for its release (as Esc's
@@ -383,7 +655,7 @@ impl RouteMemory {
     /// The parameter of this press (chosen now, kept) or release (the kept
     /// one; the key if no press was seen) of `key` (a key, or a mouse button
     /// after the 256 keys).
-    pub(crate) fn param(&self, key: u32, pressed: bool, on: &[u32]) -> u32 {
+    pub(crate) fn param(&self, key: u32, pressed: bool, on: &[u32], prompts: &[(u32, u64)]) -> u32 {
         let index = match key {
             0..0x100 => key,
             MOUSE_FIRST..MOUSE_BUTTONS_END => 0x100 + (key - MOUSE_FIRST),
@@ -393,7 +665,7 @@ impl RouteMemory {
             return key;
         };
         if pressed {
-            let p = route_param(key, on);
+            let p = route_param(key, on, prompts);
             cell.store(p, Ordering::Relaxed);
             p
         } else {
@@ -546,6 +818,10 @@ fn parse_default(text: &str) -> (Vec<Binding>, Vec<String>) {
                 .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect())
                 .unwrap_or_default(),
             route: f.get(14).and_then(|v| Route::parse(v)),
+            prompt_route: f.get(15).and_then(|v| {
+                let (key, marker) = v.trim().split_once(':')?;
+                Some((parse_key(key)?, marker.trim().to_owned()))
+            }),
             defaults,
             keys: defaults,
         });
@@ -1005,6 +1281,14 @@ fn slot_param(b: &Binding, key: Option<u32>, mouse: bool) -> u32 {
     }
 }
 
+/// The alias of a binding's key routed by prompt (only that action is on it).
+fn prompt_param(b: &Binding, key: u32) -> Option<u32> {
+    match &b.prompt_route {
+        Some((k, _)) if *k == key => alias_for(key, &prompt_route_of(b.action_hash)),
+        _ => None,
+    }
+}
+
 /// Every parameter a binding's key reaches the mapper as: its own (the
 /// alias if routed) and, for an unrouted key that other bindings route,
 /// each alias of that key (the key is live there too).
@@ -1014,8 +1298,18 @@ fn slot_params(b: &Binding, key: Option<u32>, mouse: bool) -> Vec<u32> {
         return Vec::new();
     }
     let mut out = vec![p];
-    if b.route.is_none() && p < 0x100 {
-        out.extend(aliases_of_key(p).into_iter().map(|(a, _)| a));
+    // The context aliases only: a prompt route's alias is its action's alone,
+    // and so is a state route's (it replaces the right button's prompt route,
+    // only the aims armed, only the interaction unarmed). A binding
+    // whose state route names its other key is unrouted on this one.
+    let unrouted = b.route.as_ref().is_none_or(|r| key.is_some_and(|k| !r.applies_to(k)));
+    if unrouted && p < 0x100 {
+        out.extend(
+            aliases_of_key(p)
+                .into_iter()
+                .filter(|(_, r)| r.prompt.is_none() && r.state.is_none())
+                .map(|(a, _)| a),
+        );
     }
     out
 }
@@ -1301,10 +1595,10 @@ mod tests {
         assert!(is_alias(in_car), "{in_car:#x}");
         assert!(is_alias(on_foot), "{on_foot:#x}");
         assert_ne!(in_car, on_foot);
-        assert_eq!(route_param(KEY_Q, &[IN_VEHICLE]), in_car);
-        assert_eq!(route_param(KEY_Q, &[ON_FOOT]), on_foot);
-        assert_eq!(route_param(KEY_Q, &[]), on_foot, "contexts not known: not in a vehicle");
-        assert_eq!(route_param(KEY_F, &[IN_VEHICLE]), KEY_F);
+        assert_eq!(route_param(KEY_Q, &[IN_VEHICLE], &[]), in_car);
+        assert_eq!(route_param(KEY_Q, &[ON_FOOT], &[]), on_foot);
+        assert_eq!(route_param(KEY_Q, &[], &[]), on_foot, "contexts not known: not in a vehicle");
+        assert_eq!(route_param(KEY_F, &[IN_VEHICLE], &[]), KEY_F);
         // An unrouted binding of Q (the parachute's brake) is on the key and both aliases.
         if let Some(brake) = bindings.iter().find(|b| b.route.is_none() && b.keys.contains(&Some(KEY_Q))) {
             let params = slot_params(brake, Some(KEY_Q), true);
@@ -1319,15 +1613,181 @@ mod tests {
         let (bindings, _) = parse_default(DEFAULT_TSV);
         register_routes(&bindings);
         let memory = RouteMemory::new();
-        let in_car = memory.param(KEY_Q, true, &[IN_VEHICLE]);
+        let in_car = memory.param(KEY_Q, true, &[IN_VEHICLE], &[]);
         assert_ne!(in_car, KEY_Q);
-        assert_eq!(memory.param(KEY_Q, false, &[ON_FOOT]), in_car, "out of the car with Q held");
-        let on_foot = memory.param(KEY_Q, true, &[ON_FOOT]);
+        assert_eq!(memory.param(KEY_Q, false, &[ON_FOOT], &[]), in_car, "out of the car with Q held");
+        let on_foot = memory.param(KEY_Q, true, &[ON_FOOT], &[]);
         assert_ne!(on_foot, in_car);
-        assert_eq!(memory.param(KEY_Q, false, &[IN_VEHICLE]), on_foot, "into the car with Q held");
-        assert_eq!(memory.param(KEY_Q, false, &[IN_VEHICLE]), KEY_Q, "a release with no press kept: the key");
-        assert_eq!(memory.param(KEY_F, true, &[IN_VEHICLE]), KEY_F);
-        assert_eq!(memory.param(KEY_F, false, &[]), KEY_F);
+        assert_eq!(memory.param(KEY_Q, false, &[IN_VEHICLE], &[]), on_foot, "into the car with Q held");
+        assert_eq!(memory.param(KEY_Q, false, &[IN_VEHICLE], &[]), KEY_Q, "a release with no press kept: the key");
+        assert_eq!(memory.param(KEY_F, true, &[IN_VEHICLE], &[]), KEY_F);
+        assert_eq!(memory.param(KEY_F, false, &[], &[]), KEY_F);
+    }
+
+    /// The door's lockpick prompt ("Arrombar") of `0x47496305` and of `0x28CA46BF`.
+    const BOOT: u32 = 0x4749_6305;
+    const TRUNK_X: u32 = 0x28ca_46bf;
+
+    /// Route by prompt: F goes to the action whose prompt is on
+    /// screen; with none, too old, or two, F stays F (entering the vehicle).
+    #[test]
+    fn route_by_prompt_on_screen() {
+        let (bindings, bad) = parse_default(DEFAULT_TSV);
+        assert!(bad.is_empty(), "{bad:?}");
+        register_routes(&bindings);
+        let find = |id: &str| bindings.iter().find(|b| b.id == id).unwrap_or_else(|| panic!("{id} in the table"));
+        let boot = find("0x47496305");
+        assert_eq!(boot.prompt_route.as_ref().map(|(k, m)| (*k, m.as_str())), Some((KEY_F, "BLIP_STYLE_VEHICLE_STAT_ALM_ON")));
+        let to_boot = slot_param(boot, Some(KEY_F), true);
+        let to_trunk_x = slot_param(find("0x28CA46BF"), Some(KEY_F), true);
+        assert!(is_alias(to_boot) && to_boot != to_trunk_x);
+        // its other key is not routed
+        assert_eq!(slot_param(boot, Some(0x45), true), 0x45);
+        assert_eq!(route_param(KEY_F, &[ON_FOOT], &[(BOOT, 40_000)]), to_boot, "the prompt on screen");
+        assert_eq!(route_param(KEY_F, &[ON_FOOT], &[(TRUNK_X, 0)]), to_trunk_x);
+        assert_eq!(route_param(KEY_F, &[ON_FOOT], &[]), KEY_F, "no prompt: the table's own (enter the vehicle)");
+        assert_eq!(route_param(KEY_F, &[ON_FOOT], &[(BOOT, PROMPT_WINDOW_US + 1)]), KEY_F, "a prompt too old");
+        assert_eq!(route_param(KEY_F, &[ON_FOOT], &[(BOOT, 10_000), (TRUNK_X, 20_000)]), KEY_F, "two prompts: the table's own");
+        assert_eq!(route_param(KEY_F, &[ON_FOOT], &[(0x1234_5678, 0)]), KEY_F, "a prompt of another action");
+        // exclusive: entering the vehicle (F, no route) is not on the prompt aliases
+        let enter = slot_params(find("INPUT_ENTER"), Some(KEY_F), true);
+        assert!(enter == vec![KEY_F], "INPUT_ENTER: {enter:x?}");
+    }
+
+    /// The release of a key routed by prompt goes where the press went, the
+    /// prompt gone or not.
+    #[test]
+    fn prompt_route_release_goes_where_the_press_went() {
+        let (bindings, _) = parse_default(DEFAULT_TSV);
+        register_routes(&bindings);
+        let memory = RouteMemory::new();
+        let pressed = memory.param(KEY_F, true, &[ON_FOOT], &[(BOOT, 0)]);
+        assert_ne!(pressed, KEY_F);
+        assert_eq!(memory.param(KEY_F, false, &[ON_FOOT], &[]), pressed, "the prompt went away with F held");
+        let plain = memory.param(KEY_F, true, &[ON_FOOT], &[]);
+        assert_eq!(plain, KEY_F);
+        assert_eq!(memory.param(KEY_F, false, &[ON_FOOT], &[(BOOT, 0)]), KEY_F, "a prompt came up with F held");
+    }
+
+    /// A prompt is noted only with the rule's marker in its text.
+    #[test]
+    fn prompt_noted_only_with_its_marker() {
+        let (bindings, _) = parse_default(DEFAULT_TSV);
+        register_routes(&bindings);
+        assert!(prompt_watched(TRUNK_X));
+        assert!(!prompt_watched(0x1234_5678));
+        note_prompt(TRUNK_X, "Esvaziar porta-malas");
+        assert!(prompts_seen().iter().all(|&(a, _)| a != TRUNK_X), "no marker: not on screen");
+        note_prompt(TRUNK_X, "~BLIP_STYLE_VEHICLE_STAT_ALM_ON~~s~  Arrombar");
+        assert!(prompts_seen().iter().any(|&(a, ago)| a == TRUNK_X && ago < PROMPT_WINDOW_US));
+    }
+
+    /// A rule with a window of its own (`KEY:MARKER@MS`: the jet-ski's
+    /// INPUT_VEH_DETACH on O, 750 ms, no marker): its prompt counts for that
+    /// long; the other rules keep the common 250 ms. Without its prompt, O
+    /// is the trailer's detach (0x5D1BFA76), which is never on the alias.
+    #[test]
+    fn prompt_rule_window_of_its_own() {
+        const KEY_O: u32 = 0x4f;
+        const DETACH: u32 = joaat("INPUT_VEH_DETACH");
+        let (bindings, bad) = parse_default(DEFAULT_TSV);
+        assert!(bad.is_empty(), "{bad:?}");
+        register_routes(&bindings);
+        let find = |id: &str| bindings.iter().find(|b| b.id == id).unwrap_or_else(|| panic!("{id} in the table"));
+        let detach = find("INPUT_VEH_DETACH");
+        assert_eq!(detach.prompt_route.as_ref().map(|(k, m)| (*k, m.as_str())), Some((KEY_O, "@750")));
+        assert_eq!(prompt_window(DETACH), 750_000);
+        assert_eq!(prompt_window(BOOT), PROMPT_WINDOW_US, "the other rules keep the common window");
+        let to_detach = slot_param(detach, Some(KEY_O), true);
+        assert!(is_alias(to_detach), "{to_detach:#x}");
+        assert_eq!(route_param(KEY_O, &[IN_VEHICLE], &[(DETACH, 600_000)]), to_detach, "600 ms: still on screen for this rule");
+        assert_eq!(route_param(KEY_O, &[IN_VEHICLE], &[(DETACH, 750_001)]), KEY_O, "past its window: the trailer's detach");
+        assert_eq!(route_param(KEY_O, &[IN_VEHICLE], &[]), KEY_O, "no prompt: the trailer's detach");
+        assert_eq!(route_param(KEY_F, &[ON_FOOT], &[(BOOT, 300_000)]), KEY_F, "300 ms is past the common window");
+        assert_eq!(slot_params(find("0x5D1BFA76"), Some(KEY_O), true), vec![KEY_O], "the trailer's detach is not on the alias");
+    }
+
+    /// The state route's grammar (column 15 `[KEY:][!]state:NAME[;contexts]`):
+    /// the key it names, its bit, its contexts; malformed text is no route.
+    #[test]
+    fn state_route_parses_and_holds() {
+        use crate::input_state::{ARMED, PLAY};
+        const MOUSE_RIGHT: u32 = 0x1001;
+        const KEY_UP: u32 = 0x26;
+        let r = Route::parse("MOUSE_RIGHT:!state:armed;579FFAC8").expect("a state route");
+        assert_eq!(r.state, Some(StateRoute { name: "armed", bit: ARMED, not: true, key: Some(MOUSE_RIGHT) }));
+        assert_eq!((r.not, r.contexts.as_slice(), r.prompt), (false, &[IN_VEHICLE][..], None));
+        assert_eq!(Route::parse(&r.text()).as_ref(), Some(&r), "{}", r.text());
+        assert!(r.applies_to(MOUSE_RIGHT) && !r.applies_to(KEY_UP));
+        assert!(r.holds_state(&[IN_VEHICLE], PLAY));
+        assert!(!r.holds_state(&[IN_VEHICLE], PLAY | ARMED));
+        assert!(!r.holds_state(&[ON_FOOT], PLAY), "its context off");
+        assert!(!r.holds_state(&[], 0), "contexts not known: not in a vehicle");
+        let plain = Route::parse("state:armed").expect("no key, no contexts");
+        assert_eq!(plain.state.map(|s| (s.key, s.not)), Some((None, false)));
+        assert!(plain.contexts.is_empty() && plain.applies_to(KEY_UP) && plain.applies_to(MOUSE_RIGHT));
+        assert!(plain.holds_state(&[], ARMED) && !plain.holds_state(&[IN_VEHICLE], PLAY));
+        assert_eq!(plain.text(), "state:armed");
+        let off_car = Route::parse("state:armed;!579FFAC8").expect("negated contexts");
+        assert!(off_car.holds_state(&[ON_FOOT], ARMED) && !off_car.holds_state(&[IN_VEHICLE], ARMED));
+        for bad in ["state:", "state:nadando", "!state:xyz", "KEY_XYZZY:state:armed", "MOUSE_RIGHT!state:armed", "state:armed;", "state:armed;zz"] {
+            assert_eq!(Route::parse(bad), None, "{bad}");
+        }
+        // A context route has no state part: it never holds as one, it is for every key.
+        let ctx = Route::parse("579FFAC8").expect("a context route");
+        assert!(ctx.state.is_none() && !ctx.holds_state(&[IN_VEHICLE], ARMED) && ctx.applies_to(KEY_UP));
+    }
+
+    /// The right button by the player's state (a test run proved `armed`
+    /// at the weapon wheel's choice in the car): in the car armed it aims
+    /// (`VEH_AIM`, `VEH_CAR_AIM`, `VEH_PASSENGER_AIM`, `VEH_BOAT_AIM` on one
+    /// exclusive alias), even with a person's prompt on screen; unarmed it
+    /// interacts (`INTERACT_LOCKON_VEH` alone on another); out of the car the
+    /// button is itself; the up arrow interacts armed or not.
+    #[test]
+    fn right_button_routed_by_the_player_state() {
+        use crate::input_state::{ARMED, DRIVEBY, HELD, PLAY};
+        const MOUSE_RIGHT: u32 = 0x1001;
+        const KEY_UP: u32 = 0x26;
+        const LOCKON_VEH: u32 = joaat("INPUT_INTERACT_LOCKON_VEH");
+        let (bindings, bad) = parse_default(DEFAULT_TSV);
+        assert!(bad.is_empty(), "{bad:?}");
+        register_routes(&bindings);
+        let find = |id: &str| bindings.iter().find(|b| b.id == id).unwrap_or_else(|| panic!("{id} in the table"));
+        let veh = find("INPUT_INTERACT_LOCKON_VEH");
+        assert!(veh.prompt_route.is_none(), "the prompt route LBLIP_ is gone");
+        assert_eq!(veh.route, Route::parse("MOUSE_RIGHT:!state:armed;579FFAC8"));
+        let interact = slot_param(veh, Some(MOUSE_RIGHT), true);
+        assert!(is_alias(interact), "{interact:#x}");
+        assert_eq!(slot_params(veh, Some(MOUSE_RIGHT), true), vec![interact]);
+        assert_eq!(slot_params(veh, Some(KEY_UP), true), vec![KEY_UP], "the up arrow is not routed");
+        let aim = slot_param(find("INPUT_VEH_AIM"), Some(MOUSE_RIGHT), true);
+        assert!(is_alias(aim) && aim != interact, "{aim:#x}");
+        for id in ["INPUT_VEH_AIM", "INPUT_VEH_CAR_AIM", "INPUT_VEH_PASSENGER_AIM", "INPUT_VEH_BOAT_AIM"] {
+            assert_eq!(slot_params(find(id), Some(MOUSE_RIGHT), true), vec![aim], "{id}: only on the armed alias");
+        }
+        // Exclusive: an unrouted binding of the button stays on the button only.
+        assert_eq!(slot_params(find("INPUT_AIM"), Some(MOUSE_RIGHT), true), vec![MOUSE_RIGHT]);
+        let car = [IN_VEHICLE];
+        assert_eq!(route_param_with(MOUSE_RIGHT, &car, &[], PLAY | ARMED), aim);
+        assert_eq!(route_param_with(MOUSE_RIGHT, &car, &[], PLAY), interact);
+        assert_eq!(route_param_with(MOUSE_RIGHT, &car, &[(LOCKON_VEH, 0)], PLAY | ARMED), aim, "armed always aims");
+        assert_eq!(route_param_with(MOUSE_RIGHT, &car, &[(LOCKON_VEH, 0)], PLAY), interact);
+        assert_eq!(route_param_with(MOUSE_RIGHT, &car, &[], PLAY | HELD | DRIVEBY), interact, "only `armed` decides");
+        assert_eq!(route_param_with(MOUSE_RIGHT, &car, &[], 0), interact, "state not read: unarmed");
+        assert_eq!(route_param_with(MOUSE_RIGHT, &[ON_FOOT], &[], PLAY | ARMED), MOUSE_RIGHT, "on foot: the button itself");
+        assert_eq!(route_param_with(MOUSE_RIGHT, &[ON_FOOT], &[], PLAY), MOUSE_RIGHT);
+        assert_eq!(route_param_with(KEY_UP, &car, &[], PLAY | ARMED), KEY_UP);
+        // The release goes where the press went (the tests' state: not read, unarmed).
+        let memory = RouteMemory::new();
+        assert_eq!(memory.param(MOUSE_RIGHT, true, &car, &[]), interact);
+        assert_eq!(memory.param(MOUSE_RIGHT, false, &[ON_FOOT], &[]), interact, "out of the car with the button held");
+        assert_eq!(memory.param(MOUSE_RIGHT, true, &[ON_FOOT], &[]), MOUSE_RIGHT);
+        assert_eq!(memory.param(MOUSE_RIGHT, false, &car, &[]), MOUSE_RIGHT, "into the car with it held");
+        // The wheel is never routed.
+        assert_eq!(memory.param(0x1008, true, &car, &[]), 0x1008);
+        assert!(aliases_of_key(MOUSE_RIGHT).iter().all(|(_, r)| r.prompt.is_none()), "no route by prompt left on the button");
+        assert!(alias_key(aim) == Some(MOUSE_RIGHT) && alias_key(interact) == Some(MOUSE_RIGHT));
     }
 
     /// The routes of column 15 name only contexts of `crate::inputrules`'

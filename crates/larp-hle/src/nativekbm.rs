@@ -499,6 +499,9 @@ unsafe extern "C" fn tick_hook() {
         native_tick();
         crate::mouselook::tick();
     }
+    if crate::playerstate::active() {
+        crate::playerstate::tick();
+    }
     let original = ORIGINAL_TICK.load(Ordering::Acquire);
     // SAFETY: the detour stored the copy before the hook could be reached.
     unsafe { std::mem::transmute::<usize, VoidFn>(original)() };
@@ -1196,7 +1199,8 @@ unsafe extern "C" fn kbm_listener(context: usize, event: *const Event) {
         }
         0x1000 => {
             COUNTS.mouse.fetch_add(1, Ordering::Relaxed);
-            // A mouse button with a route: its alias, as a key.
+            // A mouse button with a route (the right button with
+            // INTERACT_LOCKON_VEH's prompt on screen): its alias, as a key.
             if crate::keymap::live() && crate::keymap::has_routes(param) {
                 keymap_key(&mut e, param, pressed);
             }
@@ -1317,9 +1321,10 @@ fn keymap_key(e: &mut Event, vk: u32, pressed: bool) {
         param = route;
         e.id = (route << 8) | (e.id & 0xff);
     } else if crate::keymap::has_routes(vk) {
-        // A key routed by context (Q is the radio only in a vehicle): the
-        // alias chosen at the press; the release goes there too.
-        let routed = KEY_ROUTES.param(vk, pressed, &contexts_on());
+        // A key routed by prompt (F with the lockpick's prompt on screen) or
+        // by context (Q is the radio only in a vehicle): the alias chosen at
+        // the press; the release goes there too.
+        let routed = KEY_ROUTES.param(vk, pressed, &contexts_on(), &crate::keymap::prompts_seen());
         if pressed && ROUTE_LINES.fetch_add(1, Ordering::Relaxed) < ROUTE_LINES_MAX {
             tracing::info!(
                 key = %crate::keymap::key_name(vk),
