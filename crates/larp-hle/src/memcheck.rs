@@ -57,9 +57,9 @@ use windows_sys::Win32::System::Memory::{
 };
 
 /// How long a region stays kept, in ms.
-pub const TTL_MS: u64 = 200;
+pub const TTL_MS: u64 = 30_000;
 /// Regions kept at most.
-pub const MOST_REGIONS: usize = 64;
+pub const MOST_REGIONS: usize = 512;
 
 const READ_FLAGS: u32 =
     PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
