@@ -186,12 +186,33 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "graphics_preset",
         store: Store::Menu,
-        values: &[
-            ("performance", "menu.choice.performance"),
-            ("restore", "look.preset.performance.restore"),
-        ],
+        values: PRESET_TIERS,
         first: None,
     },
+    Start { key: "group_lighting", store: Store::Menu, values: GROUP_TIERS, first: None },
+    Start { key: "group_shadows", store: Store::Menu, values: GROUP_TIERS, first: None },
+    Start { key: "group_reflections", store: Store::Menu, values: GROUP_TIERS, first: None },
+    Start { key: "group_water_volumetrics", store: Store::Menu, values: GROUP_TIERS, first: None },
+    Start { key: "group_textures", store: Store::Menu, values: GROUP_TIERS, first: None },
+    Start { key: "group_world", store: Store::Menu, values: GROUP_TIERS, first: None },
+];
+
+const PRESET_TIERS: &[(&str, &str)] = &[
+    ("ultra_low", "look.preset.ultra_low"),
+    ("low", "menu.choice.low"),
+    ("medium", "menu.choice.medium"),
+    ("high", "menu.choice.high"),
+    ("ultra", "menu.choice.ultra"),
+    ("restore", "look.preset.performance.restore"),
+];
+
+const GROUP_TIERS: &[(&str, &str)] = &[
+    ("default", "menu.value.default"),
+    ("ultra_low", "look.preset.ultra_low"),
+    ("low", "menu.choice.low"),
+    ("medium", "menu.choice.medium"),
+    ("high", "menu.choice.high"),
+    ("ultra", "menu.choice.ultra"),
 ];
 
 pub(super) fn start(key: &str) -> Option<usize> {
@@ -282,10 +303,18 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
 
 /// The index of a start option's value as kept (0, the default, when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
-    if STARTS[i].key == "graphics_preset" {
-        return usize::from(performance_backup_available(s));
-    }
     let o = &STARTS[i];
+    if o.key == "graphics_preset" {
+        if let Some(v) = menu::value(s, o.key)
+            && let Some(idx) = o.values[..5].iter().position(|(k, _)| *k == v)
+        {
+            return idx;
+        }
+        return if performance_backup_available(s) { 5 } else { 2 };
+    }
+    if let Some(rows) = group_rows(o.key) {
+        return group_current_index(s, o, rows);
+    }
     if o.key == "panel_shown" {
         // (What shows now: F9 changes it too.)
         return larp_gpu::overlay::perf::size() as usize;
@@ -323,6 +352,18 @@ pub fn set_by_menu(var: &'static str) {
 /// A start option set to its value `to` and kept.
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
+    if o.key == "graphics_preset" {
+        if to >= 5 {
+            restore_graphics_preset(s);
+        } else {
+            apply_graphics_preset(s, to);
+        }
+        return;
+    }
+    if let Some(rows) = group_rows(o.key) {
+        apply_group_tier(s, o, rows, to);
+        return;
+    }
     let value = o.values[to].0;
     if o.key == "panel_shown" {
         // At once and not kept: the panel at the start is `perf_overlay`'s.
@@ -401,10 +442,129 @@ pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
     println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
 }
 
-const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
-    ("upscaler_mode", "ultra performance"),
-    ("texture_detail", "2 levels down"),
+type TierRow = (&'static str, [&'static str; 5]);
+
+// Tier order: [Ultra Low, Low, Medium, High, Ultra].
+// Intentionally excludes `upscaler_mode = native` (Series S assertion +0x2219650),
+// resolution, frame_rate, frame_generation, upscaler, gamma, and exposure.
+const UPSCALE_PRESET_ROWS: &[TierRow] = &[
+    ("upscaler_mode", ["ultra performance", "performance", "balanced", "quality", "ultra quality"]),
 ];
+
+const LIGHTING_GROUP: &[TierRow] = &[
+    ("lighting_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("global_illumination_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("alpha_transmission", ["low", "low", "medium", "high", "ultra"]),
+    ("subsurface_scatter_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("timecycle_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("volumetrics_lighting_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("water_lighting_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("lens_flares_screen_res_div_exponent", ["4", "3", "2", "1", "0"]),
+];
+
+const SHADOWS_GROUP: &[TierRow] = &[
+    ("directional_shadow_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("local_shadow_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("directional_screen_space_shadow_quality", ["0", "1", "1", "2", "3"]),
+    ("world_height_shadow_quality", ["0", "1", "1", "2", "3"]),
+    ("rt_directional_shadows", ["low", "low", "medium", "high", "ultra"]),
+    ("rt_local_shadows", ["low", "low", "medium", "high", "ultra"]),
+    ("rt_lod_light_shadows", ["off", "off", "off", "on", "on"]),
+    ("rt_dynamic_shadows", ["off", "off", "on", "on", "on"]),
+    ("bvh_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("shadow_alpha_shadow_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("shadow_alpha_tinted_shadows", ["off", "off", "off", "on", "on"]),
+    ("shadow_grass_shadows", ["low", "low", "medium", "high", "ultra"]),
+    ("shadow_long_shadows", ["off", "off", "off", "on", "on"]),
+    ("shadow_particle_shadows", ["off", "off", "off", "on", "on"]),
+    ("shadow_soft_shadows", ["low", "low", "medium", "high", "ultra"]),
+];
+
+const REFLECTIONS_GROUP: &[TierRow] = &[
+    ("reflection_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("mirror_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("ssro_sample_count", ["1", "1", "2", "4", "8"]),
+    ("water_reflection_ssr", ["off", "off", "on", "on", "on"]),
+    ("water_reflection_res_x", ["256", "512", "512", "1024", "2048"]),
+    ("water_reflection_res_y", ["128", "256", "256", "512", "1024"]),
+];
+
+const WATER_VOLUMETRICS_GROUP: &[TierRow] = &[
+    ("volumetrics_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("volumetrics_lighting_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("volumetrics_raymarch_resolution_unclamped", ["off", "off", "off", "off", "on"]),
+    ("water_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("water_lighting_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("water_simulation_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("water_surface_wave_sim_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("water_tessellation_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("water_reflection_ssr", ["off", "off", "on", "on", "on"]),
+    ("water_reflection_res_x", ["256", "512", "512", "1024", "2048"]),
+    ("water_reflection_res_y", ["128", "256", "256", "512", "1024"]),
+];
+
+const TEXTURES_GROUP: &[TierRow] = &[
+    ("texture_detail", ["2 levels down", "1 level down", "full", "full", "full"]),
+    ("texture_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("texture_streaming_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("people_texture_limit", ["low", "low", "medium", "high", "ultra"]),
+    ("people_props_texture_limit", ["low", "low", "medium", "high", "ultra"]),
+    ("vehicle_texture_limit", ["low", "low", "medium", "high", "ultra"]),
+    ("weapon_texture_limit", ["low", "low", "medium", "high", "ultra"]),
+    ("decoration_texture_shift", ["3", "2", "1", "0", "0"]),
+];
+
+const WORLD_GROUP: &[TierRow] = &[
+    ("particle_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("tessellation", ["low", "low", "medium", "high", "ultra"]),
+    ("decal_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("deepsurface_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("pom_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("tree_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("tree_tessellation_enabled", ["off", "off", "off", "on", "on"]),
+    ("imposter_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("fur_display_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("hair_simulation_quality", ["low", "low", "medium", "high", "ultra"]),
+    ("hair_gpu_memory_budget", ["low", "low", "medium", "high", "ultra"]),
+    ("grass_lod", ["0.25", "0.5", "1", "1.5", "2"]),
+    ("object_detail_distance", ["0.5", "0.75", "1", "1.5", "2"]),
+    ("vehicle_hd_count", ["1", "2", "3", "6", "8"]),
+    ("small_cull_threshold", ["2", "1", "1", "0.5", "0"]),
+];
+
+fn group_rows(key: &str) -> Option<&'static [TierRow]> {
+    match key {
+        "group_lighting" => Some(LIGHTING_GROUP),
+        "group_shadows" => Some(SHADOWS_GROUP),
+        "group_reflections" => Some(REFLECTIONS_GROUP),
+        "group_water_volumetrics" => Some(WATER_VOLUMETRICS_GROUP),
+        "group_textures" => Some(TEXTURES_GROUP),
+        "group_world" => Some(WORLD_GROUP),
+        _ => None,
+    }
+}
+
+fn all_preset_rows() -> Vec<TierRow> {
+    let mut seen = Vec::new();
+    let sources = [
+        UPSCALE_PRESET_ROWS,
+        LIGHTING_GROUP,
+        SHADOWS_GROUP,
+        REFLECTIONS_GROUP,
+        WATER_VOLUMETRICS_GROUP,
+        TEXTURES_GROUP,
+        WORLD_GROUP,
+    ];
+    for group in sources {
+        for &row in group {
+            if !seen.iter().any(|&(k, _)| k == row.0) {
+                seen.push(row);
+            }
+        }
+    }
+    seen
+}
+
 const PERFORMANCE_BACKUP_MARKER: &str = "performance_preset_backup";
 
 fn performance_backup_key(key: &str) -> String {
@@ -415,53 +575,88 @@ pub(super) fn performance_backup_available(s: &State) -> bool {
     menu::value(s, PERFORMANCE_BACKUP_MARKER).as_deref() == Some("1")
 }
 
-/// Apply only the two graphics options with a documented, direct performance
-/// trade-off. Save their previous values in menu_style.ini for later restore.
-pub(super) fn apply_performance_preset(s: &mut State) {
-    let had_backup = performance_backup_available(s);
-    let targets: Vec<(usize, &str, super::Pick)> = PERFORMANCE_SETTINGS
-        .iter()
-        .filter_map(|&(key, value)| {
+fn collect_tier_targets(s: &State, rows: &[TierRow], tier: usize) -> Vec<(usize, &'static str, super::Pick)> {
+    rows.iter()
+        .filter_map(|&(key, values)| {
             let index = s.opts.iter().position(|o| o.def.key == key)?;
             let opt = &s.opts[index];
             if opt.env.is_some() {
                 return None;
             }
-            Some((index, key, super::parse(opt.def, value)?))
+            Some((index, key, super::parse(opt.def, values[tier])?))
         })
-        .collect();
+        .collect()
+}
 
+fn group_current_index(s: &State, o: &Start, rows: &[TierRow]) -> usize {
+    if !s.opts.is_empty() {
+        let all_default = rows.iter().all(|&(key, _)| {
+            s.opts.iter().find(|opt| opt.def.key == key).is_some_and(|opt| opt.wanted.is_none())
+        });
+        if all_default {
+            return 0;
+        }
+        for tier in 0..5 {
+            let matches_tier = rows.iter().all(|&(key, vals)| {
+                s.opts
+                    .iter()
+                    .find(|opt| opt.def.key == key)
+                    .is_some_and(|opt| opt.env.is_some() || super::parse(opt.def, vals[tier]) == Some(opt.wanted))
+            });
+            if matches_tier {
+                return tier + 1;
+            }
+        }
+    }
+    menu::value(s, o.key)
+        .and_then(|v| o.values.iter().position(|(k, _)| *k == v))
+        .unwrap_or(0)
+}
+
+/// Apply one of the 5 graphics presets (`0..5`), saving a one-time snapshot
+/// of prior user settings in `menu_style.ini` for later restore.
+pub(super) fn apply_graphics_preset(s: &mut State, tier: usize) {
+    let tier = tier.min(4);
+    let rows = all_preset_rows();
+    let targets = collect_tier_targets(s, &rows, tier);
     if targets.is_empty() {
         s.menu.note = Some(larp_core::i18n::text("look.preset.performance.fixed").to_owned());
         return;
     }
 
-    if !had_backup {
+    if !performance_backup_available(s) {
         for &(index, key, _) in &targets {
             let opt = &s.opts[index];
-            let previous = opt.wanted.map_or_else(
-                || "default".to_owned(),
-                |i| opt.def.choices[i].text.to_owned(),
-            );
+            let previous = opt.wanted.map_or_else(|| "default".to_owned(), |i| opt.def.choices[i].text.to_owned());
             menu::set_value(s, &performance_backup_key(key), Some(&previous));
         }
         menu::set_value(s, PERFORMANCE_BACKUP_MARKER, Some("1"));
     }
 
-    for (index, _, value) in targets {
-        menu::change(s, index, value);
+    let changes: Vec<(usize, super::Pick)> = targets.iter().map(|&(i, _, pick)| (i, pick)).collect();
+    menu::change_many(s, &changes);
+
+    let tier_key = PRESET_TIERS[tier].0;
+    menu::set_value(s, "graphics_preset", Some(tier_key));
+    for s_opt in STARTS {
+        if group_rows(s_opt.key).is_some() {
+            menu::set_value(s, s_opt.key, Some(tier_key));
+        }
     }
-    s.menu.note = Some(larp_core::i18n::text("look.preset.performance.applied").to_owned());
+
+    let label = name(PRESET_TIERS[tier].1);
+    s.menu.note = Some(larp_core::i18n::format("look.preset.applied", &[&label]));
 }
 
 /// Restore the exact values captured before the first preset application.
-pub(super) fn restore_performance_preset(s: &mut State) {
+pub(super) fn restore_graphics_preset(s: &mut State) {
     if !performance_backup_available(s) {
         s.menu.note = Some(larp_core::i18n::text("look.preset.performance.no_backup").to_owned());
         return;
     }
 
-    let previous: Vec<(usize, super::Pick)> = PERFORMANCE_SETTINGS
+    let rows = all_preset_rows();
+    let previous: Vec<(usize, super::Pick)> = rows
         .iter()
         .filter_map(|&(key, _)| {
             let value = menu::value(s, &performance_backup_key(key))?;
@@ -470,22 +665,48 @@ pub(super) fn restore_performance_preset(s: &mut State) {
         })
         .collect();
 
-    for (index, value) in previous {
-        menu::change(s, index, value);
-    }
-    for &(key, _) in PERFORMANCE_SETTINGS {
+    menu::change_many(s, &previous);
+    for &(key, _) in &rows {
         menu::set_value(s, &performance_backup_key(key), None);
     }
     menu::set_value(s, PERFORMANCE_BACKUP_MARKER, None);
+    menu::set_value(s, "graphics_preset", None);
+    for s_opt in STARTS {
+        if group_rows(s_opt.key).is_some() {
+            menu::set_value(s, s_opt.key, None);
+        }
+    }
     s.menu.note = Some(larp_core::i18n::text("look.preset.performance.restored").to_owned());
 }
 
-pub(super) fn toggle_performance_preset(s: &mut State) {
-    if performance_backup_available(s) {
-        restore_performance_preset(s);
+fn apply_group_tier(s: &mut State, o: &Start, rows: &[TierRow], to: usize) {
+    let changes: Vec<(usize, super::Pick)> = if to == 0 {
+        rows.iter()
+            .filter_map(|&(key, _)| {
+                let index = s.opts.iter().position(|opt| opt.def.key == key)?;
+                (s.opts[index].env.is_none()).then_some((index, None))
+            })
+            .collect()
     } else {
-        apply_performance_preset(s);
+        let tier = (to - 1).min(4);
+        collect_tier_targets(s, rows, tier)
+            .into_iter()
+            .map(|(index, _, pick)| (index, pick))
+            .collect()
+    };
+
+    if changes.is_empty() {
+        s.menu.note = Some(larp_core::i18n::text("look.preset.performance.fixed").to_owned());
+        return;
     }
+
+    menu::change_many(s, &changes);
+    menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
+    menu::set_value(s, "graphics_preset", None);
+    let group_key = format!("look.start.{}.label", o.key);
+    let group_label = larp_core::i18n::text(&group_key);
+    let tier_label = name(o.values[to].1);
+    s.menu.note = Some(larp_core::i18n::format("look.group.applied", &[&group_label, &tier_label]));
 }
 
 // ---------------------------------------------------------------- restart
@@ -676,19 +897,75 @@ mod tests {
     }
 
     #[test]
-    fn performance_preset_only_uses_known_picture_settings() {
-        for &(key, value) in PERFORMANCE_SETTINGS {
+    fn graphics_presets_and_groups_only_use_valid_settings() {
+        let rows = all_preset_rows();
+        assert!(rows.len() > 30, "expected full multi-group preset table");
+        for (key, values) in rows {
             let setting = larp_game::settings::SETTINGS
                 .iter()
                 .find(|setting| setting.key == key)
-                .unwrap();
-            assert_eq!(
-                setting.page,
-                larp_game::settings::Page::Picture,
-                "{key} must remain a tested picture setting"
-            );
-            assert!(super::super::parse(setting, value).is_some(), "{key} must offer {value}");
+                .unwrap_or_else(|| panic!("unknown preset key {key}"));
+            for (tier, value) in values.iter().enumerate() {
+                assert!(
+                    super::super::parse(setting, value).is_some(),
+                    "{key} tier {tier} invalid value {value}"
+                );
+            }
         }
+        for s_opt in STARTS {
+            if let Some(group) = group_rows(s_opt.key) {
+                for &(key, _) in group {
+                    assert!(
+                        larp_game::settings::SETTINGS.iter().any(|s| s.key == key),
+                        "{}: unknown key {key}",
+                        s_opt.key
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn graphics_preset_apply_and_restore_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-preset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut opts: Vec<super::super::Opt> = larp_game::settings::SETTINGS
+            .iter()
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        // Seed one non-default setting so restore verifies exact value restoration.
+        let lighting_idx = opts.iter().position(|o| o.def.key == "lighting_quality").unwrap();
+        opts[lighting_idx].wanted = super::super::parse(opts[lighting_idx].def, "medium").unwrap();
+
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse("lighting_quality = medium\n"),
+            opts,
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        apply_graphics_preset(&mut s, 0); // Ultra Low
+        assert!(performance_backup_available(&s));
+        assert_eq!(s.opts[lighting_idx].text(s.opts[lighting_idx].wanted), "low");
+
+        apply_graphics_preset(&mut s, 4); // Ultra
+        assert_eq!(s.opts[lighting_idx].text(s.opts[lighting_idx].wanted), "ultra");
+
+        restore_graphics_preset(&mut s);
+        assert!(!performance_backup_available(&s));
+        assert_eq!(s.opts[lighting_idx].text(s.opts[lighting_idx].wanted), "medium");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Alt+Enter keeps the mode it switched to in the menu's file, the way

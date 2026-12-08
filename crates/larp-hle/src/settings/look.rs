@@ -129,9 +129,135 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
 /// The untested options' tabs, by their keys.
 const UNTESTED_TABS: [&str; 4] = ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"];
 
+/// Grouped sections inside each of the four graphics tabs (`UNTESTED_TABS`).
+/// `+key` pulls a `super::extra::STARTS` control; remaining `Page::Untested`
+/// keys matching `untested_tab` fall through to the last section of that tab.
+const UNTESTED_SECTIONS: &[&[(&str, &[&str])]; 4] = &[
+    &[
+        ("look.section.presets", &["+graphics_preset"]),
+        (
+            "look.section.groups",
+            &[
+                "+group_lighting",
+                "+group_shadows",
+                "+group_reflections",
+                "+group_water_volumetrics",
+                "+group_textures",
+                "+group_world",
+            ],
+        ),
+        (
+            "look.section.lighting",
+            &[
+                "lighting_quality",
+                "global_illumination_quality",
+                "alpha_transmission",
+                "subsurface_scatter_quality",
+                "timecycle_quality",
+                "lens_flares_screen_res_div_exponent",
+            ],
+        ),
+        ("look.section.reflections", &["reflection_quality", "mirror_quality", "ssro_sample_count"]),
+        (
+            "look.section.world",
+            &[
+                "particle_quality",
+                "tessellation",
+                "decal_quality",
+                "deepsurface_quality",
+                "pom_quality",
+                "tree_quality",
+                "tree_tessellation_enabled",
+                "imposter_quality",
+                "fur_display_quality",
+                "hair_simulation_quality",
+                "hair_gpu_memory_budget",
+                "damage_models_enabled",
+            ],
+        ),
+        (
+            "look.section.advanced",
+            &[
+                "async_compute_enabled",
+                "transfer_queues_enabled",
+                "vrs_enabled",
+                "map_msaa",
+                "desired_fps",
+                "graphics_quality_preset",
+                "sharpen_intensity",
+            ],
+        ),
+    ],
+    &[
+        ("look.section.groups", &["+group_shadows"]),
+        (
+            "look.section.ray_tracing",
+            &["bvh_quality", "rt_directional_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows"],
+        ),
+        (
+            "look.section.shadows",
+            &[
+                "directional_shadow_quality",
+                "local_shadow_quality",
+                "directional_screen_space_shadow_quality",
+                "world_height_shadow_quality",
+                "shadow_soft_shadows",
+                "shadow_alpha_shadow_quality",
+                "shadow_alpha_tinted_shadows",
+                "shadow_grass_shadows",
+                "shadow_long_shadows",
+                "shadow_particle_shadows",
+            ],
+        ),
+    ],
+    &[
+        ("look.section.groups", &["+group_textures"]),
+        (
+            "look.section.texture_limits",
+            &[
+                "texture_quality",
+                "texture_streaming_quality",
+                "texture_upgrades_a_frame",
+                "texture_level_bias",
+                "decoration_texture_shift",
+                "people_texture_limit",
+                "people_props_texture_limit",
+                "vehicle_texture_limit",
+                "weapon_texture_limit",
+            ],
+        ),
+        (
+            "look.section.lod_distances",
+            &["object_detail_distance", "grass_lod", "vehicle_lod_bias", "vehicle_hd_count", "small_cull_threshold"],
+        ),
+    ],
+    &[
+        ("look.section.groups", &["+group_water_volumetrics"]),
+        (
+            "look.section.volumetrics",
+            &["volumetrics_quality", "volumetrics_lighting_quality", "volumetrics_raymarch_resolution_unclamped"],
+        ),
+        (
+            "look.section.water",
+            &[
+                "water_quality",
+                "water_lighting_quality",
+                "water_simulation_quality",
+                "water_surface_wave_sim_quality",
+                "water_tessellation_quality",
+                "water_reflection_ssr",
+                "water_reflection_res_x",
+                "water_reflection_res_y",
+            ],
+        ),
+    ],
+];
+
 fn untested_tab(key: &str) -> usize {
     if key.contains("shadow") || key.starts_with("rt_") {
         1
+    } else if key.contains("reflection") || key == "mirror_quality" || key == "ssro_sample_count" {
+        if key.starts_with("water") { 3 } else { 0 }
     } else if key.starts_with("water") || key.starts_with("volumetrics") {
         3
     } else if key.starts_with("tex_")
@@ -141,6 +267,7 @@ fn untested_tab(key: &str) -> usize {
         || key.contains("cull")
         || key.contains("decoration")
         || key == "object_detail_distance"
+        || key == "vehicle_hd_count"
     {
         2
     } else {
@@ -148,9 +275,45 @@ fn untested_tab(key: &str) -> usize {
     }
 }
 
+/// Resolves one `LAYOUT` / `UNTESTED_SECTIONS` key into a `Tab` item.
+fn resolve_item(s: &State, placed: &mut [bool], k: &str, page: Page) -> Option<Item> {
+    if k == "*style" {
+        return Some(Item::Style);
+    }
+    if k == "*see" {
+        return Some(Item::See);
+    }
+    if k == "*text" {
+        return Some(Item::Text);
+    }
+    if k == "*heap" {
+        return Some(Item::Heap);
+    }
+    if k == "*restart" {
+        return Some(Item::Restart);
+    }
+    if k == "*export" {
+        return Some(Item::Export);
+    }
+    if k == "*import" {
+        return Some(Item::Import);
+    }
+    if k == "*keyboard_driving" {
+        return Some(Item::KeyboardDriving);
+    }
+    if let Some(key) = k.strip_prefix('+') {
+        return super::extra::start(key).map(Item::Start);
+    }
+    if k == "*console" {
+        return Some(Item::Console);
+    }
+    let o = s.opts.iter().position(|o| o.def.key == k && o.def.page == page)?;
+    placed[o] = true;
+    Some(Item::Opt(o))
+}
+
 /// The tabs with the options there are, every option in one of them.
 fn tabs(s: &State) -> Vec<Tab> {
-    let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
     let mut placed = vec![false; s.opts.len()];
     let mut tabs: Vec<Tab> = LAYOUT
         .iter()
@@ -160,44 +323,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                 .iter()
                 .map(|(title, keys)| Section {
                     title,
-                    items: keys
-                        .iter()
-                        .filter_map(|&k| {
-                            if k == "*style" {
-                                return Some(Item::Style);
-                            }
-                            if k == "*see" {
-                                return Some(Item::See);
-                            }
-                            if k == "*text" {
-                                return Some(Item::Text);
-                            }
-                            if k == "*heap" {
-                                return Some(Item::Heap);
-                            }
-                            if k == "*restart" {
-                                return Some(Item::Restart);
-                            }
-                            if k == "*export" {
-                                return Some(Item::Export);
-                            }
-                            if k == "*import" {
-                                return Some(Item::Import);
-                            }
-                            if k == "*keyboard_driving" {
-                                return Some(Item::KeyboardDriving);
-                            }
-                            if let Some(key) = k.strip_prefix('+') {
-                                return super::extra::start(key).map(Item::Start);
-                            }
-                            if k == "*console" {
-                                return Some(Item::Console);
-                            }
-                            let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
-                            placed[o] = true;
-                            Some(Item::Opt(o))
-                        })
-                        .collect(),
+                    items: keys.iter().filter_map(|&k| resolve_item(s, &mut placed, k, Page::Picture)).collect(),
                 })
                 .collect(),
         })
@@ -208,15 +334,32 @@ fn tabs(s: &State) -> Vec<Tab> {
         .map(Item::Opt)
         .collect();
     tabs[0].sections.push(Section { title: "look.section.other", items: other });
-    let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
+
+    let mut graphics_tabs: Vec<Tab> = UNTESTED_TABS
+        .iter()
+        .zip(UNTESTED_SECTIONS.iter())
+        .map(|(name, sections)| Tab {
+            name,
+            sections: sections
+                .iter()
+                .map(|(title, keys)| Section {
+                    title,
+                    items: keys.iter().filter_map(|&k| resolve_item(s, &mut placed, k, Page::Untested)).collect(),
+                })
+                .collect(),
+        })
+        .collect();
+
     for (o, opt) in s.opts.iter().enumerate() {
-        if opt.def.page == Page::Untested {
-            untested[untested_tab(opt.def.key)].push(Item::Opt(o));
+        if opt.def.page == Page::Untested && !placed[o] {
+            let tab_idx = untested_tab(opt.def.key);
+            if let Some(last) = graphics_tabs[tab_idx].sections.last_mut() {
+                last.items.push(Item::Opt(o));
+            }
+            placed[o] = true;
         }
     }
-    for (name, items) in UNTESTED_TABS.iter().zip(untested) {
-        tabs.push(Tab { name, sections: vec![Section { title: "look.section.untested", items }] });
-    }
+    tabs.extend(graphics_tabs);
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
     }
@@ -396,22 +539,14 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
-            Some(&Item::Start(i)) if super::extra::STARTS[i].key == "graphics_preset" => {
-                if act & CONFIRM != 0 {
-                    super::extra::toggle_performance_preset(s);
-                } else if act & RIGHT != 0 {
-                    super::extra::apply_performance_preset(s);
-                } else if act & (RESET | LEFT) != 0 {
-                    super::extra::restore_performance_preset(s);
-                }
-            }
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
                 s.menu.note = Some(t("look.start.fixed").to_owned());
             }
             Some(&Item::Start(i)) => {
                 let n = super::extra::STARTS[i].values.len();
                 let now = super::extra::current(s, i);
-                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                let reset_to = if super::extra::STARTS[i].key == "graphics_preset" { 5 } else { 0 };
+                let to = if act & RESET != 0 { reset_to } else if back { (now + n - 1) % n } else { (now + 1) % n };
                 super::extra::set(s, i, to);
             }
             Some(Item::See) => {
@@ -765,6 +900,7 @@ fn view(s: &State) -> View {
                     | "ds_lightbar"
                     | "haptics_gain"
             ) || o.key.starts_with("panel_")
+                || o.key.starts_with("group_")
                 || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
             {
                 Vec::new()
@@ -1748,6 +1884,44 @@ mod tests {
         assert_eq!(untested_tab("texture_distance_hd_models"), 2);
         assert_eq!(untested_tab("object_detail_distance"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    #[test]
+    fn all_settings_are_placed_into_grouped_tabs() {
+        let opts: Vec<super::super::Opt> = larp_game::settings::SETTINGS
+            .iter()
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        let s = State {
+            path: std::path::PathBuf::from("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts,
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let built = tabs(&s);
+        let mut seen = vec![0usize; s.opts.len()];
+        for tab in &built {
+            for sec in &tab.sections {
+                for item in &sec.items {
+                    if let Item::Opt(o) = *item {
+                        seen[o] += 1;
+                    }
+                }
+            }
+        }
+        for (idx, count) in seen.iter().enumerate() {
+            assert_eq!(*count, 1, "option {} must appear once across tabs", s.opts[idx].def.key);
+        }
     }
 
     #[test]

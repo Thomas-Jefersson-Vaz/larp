@@ -921,6 +921,46 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     );
 }
 
+/// Apply multiple `(opt_index, pick)` changes in one batch, writing
+/// `settings.ini` at most once. Returns how many options changed.
+pub(super) fn change_many(s: &mut State, changes: &[(usize, Pick)]) -> usize {
+    let mut changed = 0usize;
+    let mut needs_queue = false;
+    for &(o, to) in changes {
+        let opt = &mut s.opts[o];
+        if opt.wanted == to {
+            continue;
+        }
+        let def = opt.def;
+        opt.wanted = to;
+        let text = to.map_or("default", |i| def.choices[i].text);
+        s.file.set(def.key, text, def.page);
+        match opt.when(s.live) {
+            When::Now | When::Reset if !def.target.in_block() => {
+                opt.running = to;
+                super::ours(def.target, to.map(|i| def.choices[i].value));
+            }
+            When::Now | When::Reset => {
+                opt.queued = Some(to);
+                needs_queue = true;
+            }
+            When::Start(_) => {}
+        }
+        changed += 1;
+    }
+    if needs_queue {
+        QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    if changed > 0 {
+        let saved = match save(&s.path, &s.file.text()) {
+            Ok(()) => format!("written to {}", s.path.display()),
+            Err(e) => format!("not written to {} ({e})", s.path.display()),
+        };
+        println!("settings       menu: batch applied {changed} option(s); {saved}");
+    }
+    changed
+}
+
 /// Words / characters of `text` in lines of at most `width` display columns.
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
