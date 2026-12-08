@@ -469,11 +469,7 @@ fn release_if_asked(device: usize) {
             let mut flight = FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
             flight.at = [0.0; 2];
         }
-        {
-            let mut radial = RADIAL_STICK.lock().unwrap_or_else(|e| e.into_inner());
-            radial.on = false;
-            radial.at = [0.0; 2];
-        }
+        clear_radial_stick();
         let flags: u32 = 3;
         for (stored, param) in [(STORED_MOUSE_X, MOUSE_X), (STORED_MOUSE_Y, MOUSE_Y)] {
             // SAFETY: the title's sender with the device's own stored value.
@@ -948,14 +944,12 @@ fn flight_axis(dx: i32, dy: i32, flying: bool) -> Option<[f32; 2]> {
     Some(f.at)
 }
 
-const RADIAL_WHEEL_CONTEXTS: [u32; 6] = [
-    0x632d_f0af,
-    0x88d6_e22a,
-    0x2bb1_4d88,
-    0x0f1b_373c,
-    0x1959_1f0e,
-    0xa5c0_60d3,
-];
+/// The radial wheels themselves: contexts whose own actions are the wheel's stick
+/// (`0x632df0af`: `0xC3F35F77`/`0xD234FBFA`, see `crate::menumappings`) or
+/// `INPUT_RADIAL_MENU_NAV_LR/UD` (`0x88d6e22a`, `0x2bb14d88`, `0xa5c060d3`).
+/// Never a menu that only allows those actions (`GameMenu` `0x0f1b373c`,
+/// `ShootingRangeMenu` `0x19591f0e`): there the mouse stays motion.
+const RADIAL_WHEEL_CONTEXTS: [u32; 4] = [0x632d_f0af, 0x88d6_e22a, 0x2bb1_4d88, 0xa5c0_60d3];
 
 const RADIAL_MOUSE_RANGE: f32 = 35.0;
 
@@ -969,7 +963,13 @@ static RADIAL_STICK: Mutex<RadialStick> = Mutex::new(RadialStick {
     at: [0.0; 2],
 });
 
-fn radial_wheel_axis(dx: i32, dy: i32, active: bool) -> Option<[f32; 2]> {
+fn clear_radial_stick() {
+    let mut rs = RADIAL_STICK.lock().unwrap_or_else(|e| e.into_inner());
+    rs.on = false;
+    rs.at = [0.0; 2];
+}
+
+fn radial_wheel_axis(dx: i32, dy: i32, gain: f32, active: bool) -> Option<[f32; 2]> {
     let mut rs = RADIAL_STICK.lock().unwrap_or_else(|e| e.into_inner());
     let frame = larp_gpu::frame::current();
     if !active {
@@ -978,17 +978,17 @@ fn radial_wheel_axis(dx: i32, dy: i32, active: bool) -> Option<[f32; 2]> {
         }
         rs.on = false;
         rs.at = [0.0; 2];
-        tracing::info!(frame, "radial wheel mouse: left, cleared MOUSE_X/Y");
+        tracing::debug!(frame, "radial wheel mouse: left, cleared MOUSE_X/Y");
         return Some([0.0; 2]);
     }
     if !rs.on {
         rs.on = true;
         rs.at = [0.0; 2];
-        tracing::info!(range_counts = RADIAL_MOUSE_RANGE, frame, "radial wheel mouse: centered unit-disc active");
+        tracing::debug!(range_counts = RADIAL_MOUSE_RANGE, gain, frame, "radial wheel mouse: centered unit-disc active");
     }
     rs.at = clamp_unit_disc([
-        rs.at[0] + dx as f32 / RADIAL_MOUSE_RANGE,
-        rs.at[1] + dy as f32 / RADIAL_MOUSE_RANGE,
+        rs.at[0] + dx as f32 * gain / RADIAL_MOUSE_RANGE,
+        rs.at[1] + dy as f32 * gain / RADIAL_MOUSE_RANGE,
     ]);
     Some(rs.at)
 }
@@ -1022,16 +1022,20 @@ fn send_look_motion(base: usize) {
     } else {
         1.0
     };
-    let radial_open = crate::contextprobe::contexts_now(150_000)
-        .iter()
-        .any(|h| RADIAL_WHEEL_CONTEXTS.contains(h));
     // The flight stick in the pilot's seat (keymap_mouse_axes.tsv `flight`);
-    // else the radial weapon wheel (centered unit disc, GTA V feel);
-    // else a stick minigame that reads the stick's POSITION (`position`): the
-    // centred axis; else the motion of this update.
-    let values = flight_axis(dx, dy, flying)
-        .or_else(|| radial_wheel_axis(dx, dy, radial_open))
-        .or_else(|| centred_axis(dx, dy, crate::contextprobe::position_axis_context()));
+    // else the radial weapon wheel (centred unit disc); else a stick minigame
+    // that reads the stick's POSITION (`position`): the centred axis; else the
+    // motion of this update.
+    let values = if let Some(flight) = flight_axis(dx, dy, flying) {
+        clear_radial_stick();
+        Some(flight)
+    } else {
+        let radial_open = crate::contextprobe::contexts_now(150_000)
+            .iter()
+            .any(|h| RADIAL_WHEEL_CONTEXTS.contains(h));
+        radial_wheel_axis(dx, dy, gain, radial_open)
+            .or_else(|| centred_axis(dx, dy, crate::contextprobe::position_axis_context()))
+    };
     for (i, (stored, param, counts)) in [(STORED_MOUSE_X, MOUSE_X, dx), (STORED_MOUSE_Y, MOUSE_Y, dy)].into_iter().enumerate() {
         let v = values.map_or(counts as f32 * crate::mouselook::UNIT * gain, |p| p[i]);
         // SAFETY: the device's stored value (inside the static device object).
@@ -1993,27 +1997,32 @@ mod tests {
 
     #[test]
     fn radial_wheel_axis_centers_clamps_and_clears_on_exit() {
-        use super::{RADIAL_STICK, radial_wheel_axis};
+        use super::{clear_radial_stick, radial_wheel_axis};
 
-        {
-            let mut rs = RADIAL_STICK.lock().unwrap_or_else(|e| e.into_inner());
-            rs.on = false;
-            rs.at = [0.0; 2];
-        }
+        clear_radial_stick();
 
         // Inactive wheel leaves normal look untouched.
-        assert_eq!(radial_wheel_axis(10, 0, false), None);
+        assert_eq!(radial_wheel_axis(10, 0, 1.0, false), None);
 
-        // Activation starts centered and maps 35 counts to full right deflection.
-        assert_eq!(radial_wheel_axis(35, 0, true), Some([1.0, 0.0]));
+        // Activation starts centered, scales by gain, and maps 35 counts at gain 1.0 to full right.
+        assert_eq!(radial_wheel_axis(35, 0, 0.5, true), Some([0.5, 0.0]));
+        assert_eq!(radial_wheel_axis(35, 0, 0.5, true), Some([1.0, 0.0]));
 
         // Further motion stays clamped on the unit disc.
-        let p = radial_wheel_axis(100, 100, true).expect("active wheel returns disc point");
+        let p = radial_wheel_axis(100, 100, 1.0, true).expect("active wheel returns disc point");
         let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
         assert!((r - 1.0).abs() < 1e-5, "{p:?}");
 
         // Closing the wheel emits [0.0, 0.0] once to clear sticky MOUSE_X/Y, then yields None.
-        assert_eq!(radial_wheel_axis(0, 0, false), Some([0.0, 0.0]));
-        assert_eq!(radial_wheel_axis(0, 0, false), None);
+        assert_eq!(radial_wheel_axis(0, 0, 1.0, false), Some([0.0, 0.0]));
+        assert_eq!(radial_wheel_axis(0, 0, 1.0, false), None);
+    }
+
+    #[test]
+    fn radial_wheel_contexts_are_no_menus() {
+        for h in super::RADIAL_WHEEL_CONTEXTS {
+            assert_eq!(crate::inputrules::menu_cursor_data(h), None, "{h:#010x}");
+            assert!(!crate::inputrules::ui_menu_context(h), "{h:#010x}");
+        }
     }
 }
