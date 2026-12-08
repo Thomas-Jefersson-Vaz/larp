@@ -437,6 +437,11 @@ fn release_if_asked(device: usize) {
             let mut flight = FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
             flight.at = [0.0; 2];
         }
+        {
+            let mut radial = RADIAL_STICK.lock().unwrap_or_else(|e| e.into_inner());
+            radial.on = false;
+            radial.at = [0.0; 2];
+        }
         let flags: u32 = 3;
         for (stored, param) in [(STORED_MOUSE_X, MOUSE_X), (STORED_MOUSE_Y, MOUSE_Y)] {
             // SAFETY: the title's sender with the device's own stored value.
@@ -911,6 +916,58 @@ fn flight_axis(dx: i32, dy: i32, flying: bool) -> Option<[f32; 2]> {
     Some(f.at)
 }
 
+const RADIAL_WHEEL_CONTEXTS: [u32; 6] = [
+    0x632d_f0af,
+    0x88d6_e22a,
+    0x2bb1_4d88,
+    0x0f1b_373c,
+    0x1959_1f0e,
+    0xa5c0_60d3,
+];
+
+fn radial_mouse_range() -> f32 {
+    static RANGE: LazyLock<f32> = LazyLock::new(|| {
+        std::env::var("LARP_RADIAL_MOUSE_RANGE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|r| r.is_finite())
+            .map_or(35.0, |r| r.clamp(5.0, 500.0))
+    });
+    *RANGE
+}
+
+struct RadialStick {
+    on: bool,
+    at: [f32; 2],
+}
+
+static RADIAL_STICK: Mutex<RadialStick> = Mutex::new(RadialStick {
+    on: false,
+    at: [0.0; 2],
+});
+
+fn radial_wheel_axis(dx: i32, dy: i32, active: bool) -> Option<[f32; 2]> {
+    let mut rs = RADIAL_STICK.lock().unwrap_or_else(|e| e.into_inner());
+    let frame = larp_gpu::frame::current();
+    if !active {
+        if !rs.on {
+            return None;
+        }
+        rs.on = false;
+        rs.at = [0.0; 2];
+        tracing::info!(frame, "radial wheel mouse: left, cleared MOUSE_X/Y");
+        return Some([0.0; 2]);
+    }
+    let range = radial_mouse_range();
+    if !rs.on {
+        rs.on = true;
+        rs.at = [0.0; 2];
+        tracing::info!(range_counts = range, frame, "radial wheel mouse: centered unit-disc active");
+    }
+    rs.at = clamp_unit_disc([rs.at[0] + dx as f32 / range, rs.at[1] + dy as f32 / range]);
+    Some(rs.at)
+}
+
 /// `LARP_NATIVE_MOUSE_LOOK`: the raw counts since the last mapper update,
 /// summed, as one `MOUSE_X` and one `MOUSE_Y` (`crate::mouselook::UNIT`
 /// each) by the device's own sender, which sends a value only when it
@@ -940,10 +997,15 @@ fn send_look_motion(base: usize) {
     } else {
         1.0
     };
-    // The flight stick in the pilot's seat (keymap_mouse_axes.tsv `flight`);
-    // else a stick minigame that reads the stick's POSITION (`position`): the
-    // centred axis; else the motion of this update.
+    let radial_open = crate::contextprobe::contexts_now(150_000)
+        .iter()
+        .any(|h| RADIAL_WHEEL_CONTEXTS.contains(h));
+    // The flight stick in the pilot's seat (keymap_mouse_axes.tsv `flight`),
+    // else the radial weapon wheel (centered unit disc, GTA V feel), else a
+    // stick minigame that reads the stick's POSITION (`position`), else the
+    // motion of this update.
     let values = flight_axis(dx, dy, flying)
+        .or_else(|| radial_wheel_axis(dx, dy, radial_open))
         .or_else(|| centred_axis(dx, dy, crate::contextprobe::position_axis_context()));
     for (i, (stored, param, counts)) in [(STORED_MOUSE_X, MOUSE_X, dx), (STORED_MOUSE_Y, MOUSE_Y, dy)].into_iter().enumerate() {
         let v = values.map_or(counts as f32 * crate::mouselook::UNIT * gain, |p| p[i]);
