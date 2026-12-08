@@ -2558,10 +2558,6 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
             hide_cursor_on_this_thread(target);
         }
         true
-        } else {
-            hide_cursor_on_this_thread(target);
-        }
-        true
     } else {
         let _state_guard = CAPTURE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let current_hwnd = CAPTURE_HWND.load(Ordering::Acquire);
