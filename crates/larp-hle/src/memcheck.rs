@@ -26,7 +26,7 @@
 //! What is kept, and what is guaranteed:
 //! - A region is what `VirtualQuery` answered: `[BaseAddress, BaseAddress +
 //!   RegionSize)`, its protection and its type. Only committed, readable
-//!   regions are kept, for [`TTL_MS`] (200 ms), at most [`MOST_REGIONS`],
+//!   regions are kept, for [`TTL_MS`] (30 s), at most [`MOST_REGIONS`],
 //!   shared by every thread.
 //! - A copy starts only on a range that was committed, of the right
 //!   protection and inside one region when it was checked, never a guard
