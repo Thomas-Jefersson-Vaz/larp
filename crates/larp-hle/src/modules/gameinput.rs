@@ -479,12 +479,6 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// a single poll.
 fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
-    // The key-mapping page of the title's settings (`crate::keymapscreen`,
-    // `LARP_KEYMAP_SCREEN`): while it captures a key the title gets no input
-    // from this poll.
-    if crate::keymapscreen::poll(keys.iter().map(|k| k.virtual_key)) {
-        return true;
-    }
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
     // Q and E (the tabs of the new look), Space and F (back to the default:
     // the row, the tab).
@@ -549,6 +543,12 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
 /// the title gets pads at rest and no keys.
 fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     use crate::settings as menu;
+    // The key-mapping page of the title's settings (`crate::keymapscreen`,
+    // `LARP_KEYMAP_SCREEN`): while it captures a key the title gets no input
+    // from this poll.
+    if crate::keymapscreen::poll(keys.iter().map(|k| k.virtual_key)) {
+        return true;
+    }
     let (held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
     let pad_pressed = pads.iter().flatten().any(PadState::pressed);
     if pad_pressed || !keys.is_empty() {
