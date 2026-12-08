@@ -756,7 +756,7 @@ unsafe fn hand_map_message(base: usize, handler: u64, ask: MapAsk, norm: [f32; 2
 /// map's cursor where the mouse is, and apply the drag and the wheel.
 unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     let Some(ret) = MAP_CAM_CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
+        crate::hook_return_lost("the map camera hook (mapmouse)");
     };
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
