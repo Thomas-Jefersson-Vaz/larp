@@ -647,6 +647,7 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
             ((c + 0.055) / 1.055).powf(2.4)
         }
     };
+    let (hdr, white) = (crate::hdr::hdr_active(), crate::hdr::paper_white());
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -663,6 +664,10 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         .add(4 * x)
                         .cast::<[u8; 4]>()
                         .write_unaligned([b, g, r, 255]),
+                    // On an HDR10 swap chain (`crate::hdr`): PQ, white at paper_white.
+                    Texel::Rgb10a2 if hdr => {
+                        out.add(4 * x).cast::<u32>().write_unaligned(crate::hdr::pq_word([r, g, b], white));
+                    }
                     Texel::Rgb10a2 => {
                         let ten = |v: u8| u32::from(v) * 1023 / 255;
                         let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
@@ -1104,7 +1109,9 @@ mod copy {
             return None;
         }
         let sq = squeeze_of(width, height);
-        let output = (width, height, format.0, sq);
+        // Re-encode when HDR switches or paper white changes live.
+        let hdr_tag = i32::from(crate::hdr::hdr_active()) | ((crate::hdr::paper_white().round() as i32) << 1);
+        let output = (width, height, format.0 | (hdr_tag << 16), sq);
         let mut drawn = POINTER.lock().unwrap_or_else(|e| e.into_inner());
         if drawn.as_ref().is_none_or(|d| d.output != output) {
             let scale = pointer_scale(height);
@@ -1152,7 +1159,9 @@ mod copy {
     ) -> Option<ID3D12Resource> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
-        let output = (width, height, format.0, sq);
+        // Re-encode when HDR switches or paper white changes live.
+        let hdr_tag = i32::from(crate::hdr::hdr_active()) | ((crate::hdr::paper_white().round() as i32) << 1);
+        let output = (width, height, format.0 | (hdr_tag << 16), sq);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
