@@ -31,6 +31,10 @@ pub(super) struct Place {
     row: Vec<usize>,
     /// Active slot (`0` or `1`) on the `Keybinds` tab, toggled with Left/Right.
     pub(super) keybind_slot: usize,
+    /// Live filter text on the `Keybinds` tab.
+    pub(super) keybind_search: String,
+    /// Whether keyboard typing is currently directed into the keybind search box.
+    pub(super) keybind_searching: bool,
     /// Asking whether to reset the tab's options to their defaults.
     ask_reset: bool,
     /// Choosing a value of the row from its list (Enter opened it): the
@@ -61,6 +65,8 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
+    /// Search filter row on the `Keybinds` tab.
+    KeybindSearch,
     /// One named binding in `crate::keymap::bindings()` by index.
     Keybind(usize),
     /// Resets every `crate::keymap` binding back to defaults (two presses).
@@ -329,15 +335,37 @@ fn keybind_group_title(group: &str) -> &'static str {
     }
 }
 
-fn keybinds_tab() -> Tab {
+fn matches_keybind_search(b: &crate::keymap::Binding, query: &str) -> bool {
+    let query = query.trim();
+    if query.is_empty() {
+        return true;
+    }
+    let pretty = crate::keymap::pretty_action(&b.id);
+    let group_label = t(keybind_group_title(&b.group));
+    let k0 = b.keys[0].map(crate::keymap::pretty_key).unwrap_or_default();
+    let k1 = b.keys[1].map(crate::keymap::pretty_key).unwrap_or_default();
+    let haystack = format!("{pretty} {} {} {group_label} {k0} {k1}", b.id, b.group).to_ascii_lowercase();
+    query
+        .split_whitespace()
+        .all(|tok| haystack.contains(&tok.to_ascii_lowercase()))
+}
+
+fn keybinds_tab(query: &str) -> Tab {
     let bindings = crate::keymap::bindings();
+    let mut mgmt = vec![Item::KeybindSearch];
+    if query.trim().is_empty() {
+        mgmt.push(Item::KeybindResetAll);
+    }
     let mut sections: Vec<Section> = vec![Section {
         title: "look.section.keybind_actions",
-        items: vec![Item::KeybindResetAll],
+        items: mgmt,
     }];
     let mut by_title: Vec<(&'static str, Vec<Item>)> = Vec::new();
     for (idx, b) in bindings.iter().enumerate() {
         if b.id.starts_with("0x") || (b.keys[0].is_none() && b.keys[1].is_none() && !b.differs()) {
+            continue;
+        }
+        if !matches_keybind_search(b, query) {
             continue;
         }
         let title = keybind_group_title(&b.group);
@@ -351,6 +379,89 @@ fn keybinds_tab() -> Tab {
         sections.push(Section { title, items });
     }
     Tab { name: "look.tab.keybinds", sections }
+}
+
+/// Processes keyboard input for live keybind action search when active (or activated via `/` or `Ctrl+F`).
+pub(super) fn handle_search_keys(s: &mut State, fresh_vks: &[u8], held_vks: &[u8]) -> bool {
+    let tabs = tabs(s);
+    let n = tabs.len();
+    if n == 0 {
+        s.menu.look.keybind_searching = false;
+        return false;
+    }
+    let tab = s.menu.look.tab.min(n - 1);
+    if tabs[tab].name != "look.tab.keybinds" {
+        s.menu.look.keybind_searching = false;
+        return false;
+    }
+    s.menu.look.row.resize(n, 0);
+    if !s.menu.look.keybind_searching {
+        let ctrl_held = held_vks.iter().any(|&vk| matches!(vk, 0x11 | 0xA2 | 0xA3));
+        let start_search = fresh_vks.contains(&0xBF) || (ctrl_held && fresh_vks.contains(&0x46));
+        if start_search {
+            s.menu.look.keybind_searching = true;
+            s.menu.look.row[tab] = 0;
+            return true;
+        }
+        return false;
+    }
+    for &vk in fresh_vks {
+        match vk {
+            0x1B => {
+                if !s.menu.look.keybind_search.is_empty() {
+                    s.menu.look.keybind_search.clear();
+                }
+                s.menu.look.keybind_searching = false;
+                s.menu.look.row[tab] = 0;
+            }
+            0x0D | 0x28 => {
+                s.menu.look.keybind_searching = false;
+                let filtered = rows(&keybinds_tab(&s.menu.look.keybind_search));
+                let first_match = filtered
+                    .iter()
+                    .position(|i| matches!(i, Item::Keybind(_)))
+                    .unwrap_or(0);
+                s.menu.look.row[tab] = first_match;
+            }
+            0x08 => {
+                s.menu.look.keybind_search.pop();
+                s.menu.look.row[tab] = 0;
+            }
+            0x2E => {
+                s.menu.look.keybind_search.clear();
+                s.menu.look.row[tab] = 0;
+            }
+            0x41..=0x5A => {
+                if s.menu.look.keybind_search.len() < 32 {
+                    s.menu.look.keybind_search.push(((vk - 0x41) + b'a') as char);
+                    s.menu.look.row[tab] = 0;
+                }
+            }
+            0x30..=0x39 => {
+                if s.menu.look.keybind_search.len() < 32 {
+                    s.menu.look.keybind_search.push(((vk - 0x30) + b'0') as char);
+                    s.menu.look.row[tab] = 0;
+                }
+            }
+            0x60..=0x69 => {
+                if s.menu.look.keybind_search.len() < 32 {
+                    s.menu.look.keybind_search.push(((vk - 0x60) + b'0') as char);
+                    s.menu.look.row[tab] = 0;
+                }
+            }
+            0x20 | 0xBD => {
+                if s.menu.look.keybind_search.len() < 32
+                    && !s.menu.look.keybind_search.is_empty()
+                    && !s.menu.look.keybind_search.ends_with(' ')
+                {
+                    s.menu.look.keybind_search.push(' ');
+                    s.menu.look.row[tab] = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// The tabs with the options there are, every option in one of them.
@@ -369,7 +480,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                 .collect(),
         });
         if *name == "look.tab.controls" {
-            tabs.push(keybinds_tab());
+            tabs.push(keybinds_tab(&s.menu.look.keybind_search));
         }
     }
     // Tested options this layout does not name: under "Other" in the first tab.
@@ -472,7 +583,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import | Item::Keybind(_) | Item::KeybindResetAll => {}
+        Item::Restart | Item::Export | Item::Import | Item::KeybindSearch | Item::Keybind(_) | Item::KeybindResetAll => {}
     }
 }
 
@@ -527,8 +638,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.look.row[tab] = (at + 1) % list.len();
     } else if act & PREV_PAGE != 0 {
+        s.menu.look.keybind_searching = false;
         s.menu.look.tab = (tab + n - 1) % n;
     } else if act & NEXT_PAGE != 0 {
+        s.menu.look.keybind_searching = false;
         s.menu.look.tab = (tab + 1) % n;
     } else if act & RESET_ALL != 0 {
         if list.iter().any(|i| matches!(i, Item::Opt(_))) {
@@ -559,6 +672,14 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     } else if !super::extra::restart() {
                         s.menu.note = Some(t("look.restart.failed").to_owned());
                     }
+                }
+            }
+            Some(Item::KeybindSearch) => {
+                if act & CONFIRM != 0 {
+                    s.menu.look.keybind_searching = true;
+                } else if act & RESET != 0 {
+                    s.menu.look.keybind_search.clear();
+                    s.menu.look.keybind_searching = false;
                 }
             }
             Some(Item::KeybindResetAll) => {
@@ -676,6 +797,8 @@ enum Control {
     Choice,
     /// Direct trigger button (`Export`, `Import`, `Restart`, `Reset All`).
     Action,
+    /// Search input bar on the `Keybinds` tab.
+    Search { active: bool },
     /// Two keybind slots rendered as keycaps; `active_slot` is 0 or 1, `capturing` highlights live capture.
     Keypair { active_slot: usize, capturing: Option<usize> },
 }
@@ -832,6 +955,31 @@ fn view(s: &State) -> View {
                     false,
                     false,
                 ),
+                Item::KeybindSearch => {
+                    let query = s.menu.look.keybind_search.trim();
+                    let active = s.menu.look.keybind_searching;
+                    let shown = if active {
+                        format!("{}|", s.menu.look.keybind_search)
+                    } else if query.is_empty() {
+                        t("look.keybinds.search.placeholder").to_owned()
+                    } else {
+                        s.menu.look.keybind_search.clone()
+                    };
+                    let match_count = if query.is_empty() {
+                        String::new()
+                    } else {
+                        list.iter().filter(|i| matches!(i, Item::Keybind(_))).count().to_string()
+                    };
+                    Line::Row {
+                        label: t("look.keybinds.search.label").to_owned(),
+                        value: shown,
+                        secondary: match_count,
+                        values: Vec::new(),
+                        control: Control::Search { active },
+                        dim: !active && query.is_empty(),
+                        pending: !query.is_empty(),
+                    }
+                }
                 Item::KeybindResetAll => empty_row(
                     t("look.keybinds.reset_all.label").to_owned(),
                     t("look.keybinds.reset_all.value").to_owned(),
@@ -1088,6 +1236,20 @@ fn view(s: &State) -> View {
                 (String::new(), String::new(), Vec::new(), Vec::new())
             }
         }
+        Some(Item::KeybindSearch) => {
+            let mut notes = Vec::new();
+            if s.menu.look.keybind_searching {
+                notes.push(t("look.keybinds.search.typing_hint").to_owned());
+            } else {
+                notes.push(format!("\t{}", t("look.keybinds.search.usage_hint")));
+            }
+            (
+                t("look.keybinds.search.label").to_owned(),
+                t("look.keybinds.search.about").to_owned(),
+                Vec::new(),
+                notes,
+            )
+        }
         Some(Item::KeybindResetAll) => (
             t("look.keybinds.reset_all.label").to_owned(),
             t("look.keybinds.reset_all.about").to_owned(),
@@ -1169,6 +1331,7 @@ fn view(s: &State) -> View {
     }
     let foot_note = match &s.menu.note {
         Some(note) => Some(note.clone()),
+        None if s.menu.look.keybind_searching => Some(t("look.keybinds.search.typing_hint").to_owned()),
         None if pending_any => Some(t("look.pending_restart").to_owned()),
         None => None,
     };
@@ -1202,7 +1365,7 @@ fn view(s: &State) -> View {
         see: menu::see(s),
         text: text_size(s).2,
         hdr_active: larp_gpu::hdr::hdr_active(),
-        capturing: rebinding.is_some(),
+        capturing: rebinding.is_some() || s.menu.look.keybind_searching,
         words: Words {
             options: t("look.options").to_owned(),
             buttons: [
@@ -1780,6 +1943,44 @@ fn draw_control(
             let sw = c.width(&shown, font);
             c.text(bx0 + (bw - sw) / 2.0, mid, &shown, font, if picked { PURE_WHITE } else { WHITE });
         }
+        Control::Search { active } => {
+            let bw = geo.s(380.0);
+            let bh = geo.s(34.0);
+            let bx0 = right_edge - bw;
+            let (by0, by1) = (mid - bh / 2.0, mid + bh / 2.0);
+            let (fill, border, text_col) = if active {
+                (AMBER_DARK, AMBER, PURE_WHITE)
+            } else if picked {
+                (CYAN_DARK, CYAN, if dim { MUTED } else { PURE_WHITE })
+            } else {
+                (CHIP_BG, CHIP_BORDER, if dim { DIM } else { WHITE })
+            };
+            c.rounded_rect(bx0, by0, right_edge, by1, geo.s(8.0), fill, 1.0, true);
+            c.rounded_outline(
+                bx0,
+                by0,
+                right_edge,
+                by1,
+                geo.s(8.0),
+                geo.s(if active || picked { 1.7 } else { 1.2 }).max(1.0),
+                border,
+                1.0,
+            );
+            let mut text_room = bw - geo.s(24.0);
+            if !secondary.is_empty() {
+                let cf = (BODY_FACE, geo.px(15.0), 700);
+                let cw = (c.width(secondary, cf) + geo.s(16.0)).max(geo.s(28.0));
+                let cx1 = right_edge - geo.s(6.0);
+                let cx0 = cx1 - cw;
+                let ch = geo.s(22.0);
+                c.rounded_rect(cx0, mid - ch / 2.0, cx1, mid + ch / 2.0, geo.s(6.0), PANEL_BG, 0.95, true);
+                let sw = c.width(secondary, cf);
+                c.text(cx0 + (cw - sw) / 2.0, mid, secondary, cf, if active { AMBER } else { CYAN_SOFT });
+                text_room = (cx0 - bx0 - geo.s(20.0)).max(geo.s(80.0));
+            }
+            let shown = c.fitted(value, font, text_room);
+            c.text(bx0 + geo.s(12.0), mid, &shown, font, text_col);
+        }
         Control::Keypair { active_slot, capturing } => {
             let kf = (BODY_FACE, geo.px(18.0), 600);
             let chip_h = geo.s(32.0);
@@ -2046,6 +2247,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 }
                 let max_label_w = match control {
                     Control::Keypair { .. } => geo.s(410.0),
+                    Control::Search { .. } => geo.s(430.0),
                     _ => geo.s(470.0),
                 };
                 let label_txt = c.fitted(label, label_font, max_label_w);
@@ -2275,6 +2477,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn keybind_search_filters_by_action_and_bound_key() {
+        let unfiltered = rows(&keybinds_tab(""));
+        let all_count = unfiltered.iter().filter(|i| matches!(i, Item::Keybind(_))).count();
+        assert!(all_count > 10, "expected named keybinds in default table");
+
+        let by_action = rows(&keybinds_tab("grapple"));
+        assert!(matches!(by_action.first(), Some(Item::KeybindSearch)));
+        assert!(
+            !by_action.contains(&Item::KeybindResetAll),
+            "filtered view keeps reset row out of the way"
+        );
+        let filtered_count = by_action.iter().filter(|i| matches!(i, Item::Keybind(_))).count();
+        assert!(filtered_count > 0 && filtered_count < all_count);
+
+        let by_mouse = rows(&keybinds_tab("lmb"));
+        assert!(
+            by_mouse.iter().any(|i| matches!(i, Item::Keybind(_))),
+            "searching by displayed key name (e.g. LMB) should match bound actions"
+        );
+    }
+
     fn sample(ask_reset: bool) -> View {
         let row = |label: &str, value: &str, secondary: &str, control| Line::Row {
             label: label.into(),
@@ -2306,13 +2530,14 @@ mod tests {
             tab: 5,
             lines: vec![
                 Line::Heading("SECTION".into()),
+                row("Search Action", "melee|", "2", Control::Search { active: true }),
                 row("Upscaler Quality", "b", "", Control::Choice),
                 row("Keyboard Driving", "b", "", Control::Switch(true)),
                 row("Melee Attack", "LMB", "Unbound", Control::Keypair { active_slot: 0, capturing: None }),
                 row("Melee Grapple", "R", "Press a key...", Control::Keypair { active_slot: 1, capturing: Some(1) }),
                 row("Export Settings", "Export", "", Control::Action),
             ],
-            picked: 3,
+            picked: 4,
             help_title: "MELEE ATTACK".into(),
             help_text: "Bind keys or mouse buttons for this action. Changes apply immediately and save to keymappings.xml.".into(),
             options: vec![("Primary Slot: LMB (Default: LMB)".into(), true), ("Secondary Slot: Unbound".into(), false)],

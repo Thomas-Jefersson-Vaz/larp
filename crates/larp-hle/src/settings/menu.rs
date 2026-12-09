@@ -397,6 +397,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     };
     let now = Instant::now();
     s.menu.last_pad_buttons = pad_buttons;
+    let prev_vks = s.menu.last_vks.clone();
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
     // The settings import's file dialog ran on a thread of its own: take its
@@ -586,6 +587,20 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         return block;
     }
+    if !classic(s) {
+        let fresh_vks: Vec<u8> = raw_vks
+            .iter()
+            .copied()
+            .filter(|vk| !prev_vks.contains(vk))
+            .collect();
+        let was_searching = s.menu.look.keybind_searching;
+        if super::look::handle_search_keys(s, &fresh_vks, raw_vks) {
+            if was_searching != s.menu.look.keybind_searching || !fresh_vks.is_empty() {
+                show(s);
+            }
+            return true;
+        }
+    }
     let mut act = pressed;
     match s.menu.repeat {
         _ if pressed & DIRECTIONS != 0 => {
@@ -611,6 +626,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.choosing = None;
+    s.menu.look.keybind_searching = false;
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;

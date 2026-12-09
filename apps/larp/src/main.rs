@@ -260,6 +260,17 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            // Wait for any relaunching parent to exit cleanly before acquiring the session lock.
+            larp_hle::modules::lifecycle::wait_for_previous();
+            #[cfg(windows)]
+            let _single_instance = if execute {
+                match larp_hle::modules::lifecycle::acquire_single_instance() {
+                    Some(guard) => Some(guard),
+                    None => return Ok(()),
+                }
+            } else {
+                None
+            };
             // The log's first lines: which larp this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
             // Save the real profile name, then apply the mod alias before
