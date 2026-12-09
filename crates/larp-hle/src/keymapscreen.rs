@@ -87,9 +87,9 @@
 //!   twice). Changes go through `crate::keymap::set_key`/`reset_all`, then
 //!   `apply` (the mapper compiles again) and, 1.5 s after the last change,
 //!   `save` (`keymappings.xml`, the classic PC layout's `KeyMappings` layout, only the
-//!   differences). After each change the current tab is rebuilt by the
-//!   title's `0x239d1b0` (`LARP_KEYMAP_SCREEN_REFRESH=live`: only the texts
-//!   change).
+//!   differences). By default, changes update only the row/description texts live
+//!   without resetting scroll/focus; `LARP_KEYMAP_SCREEN_REFRESH=rebuild`
+//!   rebuilds the whole tab via `0x239d1b0`.
 //! - "Press a key" also takes the mouse's buttons (left, right, middle, 4,
 //!   5) and wheel notches, as the classic PC layout.
 //! - The title's own "restore defaults" (the screen's hotkey, its warning
@@ -1163,8 +1163,12 @@ static CURRENT_TAB: AtomicU32 = AtomicU32::new(0);
 /// The keyboard-or-pad state differs from the last build since (ms of the
 /// screen's clock; 0: not differing).
 static DEVICE_DIFFERS_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+fn rebuild_on_change_value(env: Option<&str>) -> bool {
+    env.is_some_and(|v| v.trim().eq_ignore_ascii_case("rebuild"))
+}
+
 static REBUILD_ON_CHANGE: LazyLock<bool> = LazyLock::new(|| {
-    !std::env::var("LARP_KEYMAP_SCREEN_REFRESH").is_ok_and(|v| v.trim().eq_ignore_ascii_case("live"))
+    rebuild_on_change_value(std::env::var("LARP_KEYMAP_SCREEN_REFRESH").ok().as_deref())
 });
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -4128,7 +4132,9 @@ fn restore_all(signal: &str) {
         Err(e) => tracing::warn!(signal, removed, left, error = %e, "keymap screen: K4 restore all: yes, keys reset, but the file could not be saved"),
     }
     refresh_all();
-    REBUILD.store(true, Ordering::Release);
+    if *REBUILD_ON_CHANGE || crate::keymaprow::desc_value() {
+        REBUILD.store(true, Ordering::Release);
+    }
 }
 
 /// `p` is inside the title's image (a vtable of its).
@@ -4508,5 +4514,13 @@ mod tests {
         assert_eq!(TYPE_BUTTON, joaat_exact("Button"));
         assert_eq!(TYPE_GENERAL_INFO, joaat_exact("GeneralInfo"));
         assert_ne!(PAGE_LINK, BACK_LINK);
+    }
+
+    #[test]
+    fn refresh_defaults_to_live_without_tab_rebuild() {
+        assert!(!rebuild_on_change_value(None));
+        assert!(!rebuild_on_change_value(Some("live")));
+        assert!(rebuild_on_change_value(Some("rebuild")));
+        assert!(rebuild_on_change_value(Some(" REBUILD ")));
     }
 }
