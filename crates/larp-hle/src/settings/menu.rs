@@ -239,7 +239,7 @@ pub(super) fn start_keymap_rebind(s: &mut State, id: String, label: String, slot
         target: RebindTarget::Keymap { id, label: label.clone(), slot: slot.min(1) },
         wait_release: true,
     });
-    s.menu.note = Some(format!("Press a key or mouse button for {label} (Esc cancels, Del clears)."));
+    s.menu.note = Some(larp_core::i18n::format("look.keybinds.note.press_key", &[&label]));
 }
 
 /// Returns `(action_id, slot)` while a keymap binding is actively capturing input.
@@ -499,17 +499,17 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                 }
                 RebindTarget::Keymap { id, label, slot } => {
                     if vk == 0x1B {
-                        s.menu.note = Some("Rebind cancelled.".to_owned());
+                        s.menu.note = Some(larp_core::i18n::text("look.keybinds.note.cancelled").to_owned());
                     } else if vk == 0x2E || vk == 0x08 {
                         match crate::keymap::set_key(&id, slot, None) {
                             Ok(()) => {
                                 let _ = crate::keymap::apply();
                                 match crate::keymap::save() {
-                                    Ok(_) => s.menu.note = Some(format!("Cleared {label} slot {} (saved to keymappings.xml).", slot + 1)),
-                                    Err(e) => s.menu.note = Some(format!("Cleared {label}, but save failed ({e}).")),
+                                    Ok(_) => s.menu.note = Some(larp_core::i18n::format("look.keybinds.note.cleared_saved", &[&label, &(slot + 1)])),
+                                    Err(e) => s.menu.note = Some(larp_core::i18n::format("look.keybinds.note.cleared_unsaved", &[&label, &e])),
                                 }
                             }
-                            Err(e) => s.menu.note = Some(format!("Could not clear {label}: {e}")),
+                            Err(e) => s.menu.note = Some(larp_core::i18n::format("look.keybinds.note.clear_failed", &[&label, &e])),
                         }
                     } else if let Some(param) = crate::keymap::vk_to_key(vk) {
                         match crate::keymap::set_key(&id, slot, Some(param)) {
@@ -519,19 +519,22 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                                 let conflict = crate::keymap::conflicts().into_iter().find(|c| c.first == id || c.second == id);
                                 let saved = crate::keymap::save();
                                 let mut msg = match saved {
-                                    Ok(_) => format!("Bound {label} [slot {}] -> {pretty} (saved to keymappings.xml).", slot + 1),
-                                    Err(e) => format!("Bound {label} -> {pretty} live, but save failed ({e})."),
+                                    Ok(_) => larp_core::i18n::format("look.keybinds.note.bound_saved", &[&label, &(slot + 1), &pretty]),
+                                    Err(e) => larp_core::i18n::format("look.keybinds.note.bound_unsaved", &[&label, &pretty, &e]),
                                 };
                                 if let Some(c) = conflict {
                                     let other = if c.first == id { c.second } else { c.first };
-                                    msg.push_str(&format!(" Conflict with {}.", crate::keymap::pretty_action(&other)));
+                                    msg.push_str(&larp_core::i18n::format(
+                                        "look.keybinds.note.conflict_with",
+                                        &[&crate::keymap::pretty_action(&other)],
+                                    ));
                                 }
                                 s.menu.note = Some(msg);
                             }
-                            Err(e) => s.menu.note = Some(format!("Could not bind {label}: {e}")),
+                            Err(e) => s.menu.note = Some(larp_core::i18n::format("look.keybinds.note.bind_failed", &[&label, &e])),
                         }
                     } else {
-                        s.menu.note = Some(format!("Key {vk:#04x} cannot be bound."));
+                        s.menu.note = Some(larp_core::i18n::format("look.keybinds.note.cannot_bind", &[&format!("{vk:#04x}")]));
                     }
                 }
             }

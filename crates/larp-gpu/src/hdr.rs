@@ -12,7 +12,7 @@
 //! of `LARP_HDR_PAPER_WHITE` nits (80 to 500, 150 by default).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
@@ -223,10 +223,19 @@ fn target_color_space(format: DXGI_FORMAT, plane: Option<u32>) -> DXGI_COLOR_SPA
     }
 }
 
+/// The (colour space, format) pair the swap chain last refused, so a refusal is
+/// not asked again at every present (`u64::MAX`: none). Cleared with a new
+/// swap chain; a different pair is tried again.
+static REFUSED: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// `DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT`.
+const SUPPORT_PRESENT: u32 = 1;
+
 /// The colour space a new swap chain, or one whose buffers were made again,
 /// starts in: SDR, and no HDR shown until one is set on it.
 pub(crate) fn new_swap_chain() -> DXGI_COLOR_SPACE_TYPE {
     HDR_ACTIVE.store(false, Ordering::Relaxed);
+    REFUSED.store(u64::MAX, Ordering::Relaxed);
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
 }
 
@@ -243,8 +252,26 @@ pub(crate) fn show_color_space(
     if *current == want {
         return;
     }
+    let pair = u64::from(want.0 as u32) << 32 | u64::from(format.0 as u32);
+    if REFUSED.load(Ordering::Relaxed) == pair {
+        return;
+    }
     // SAFETY: our live swap chain.
-    let support = unsafe { swap_chain.CheckColorSpaceSupport(want) }.unwrap_or(0);
+    let checked = unsafe { swap_chain.CheckColorSpaceSupport(want) }.ok();
+    let support = checked.unwrap_or(0);
+    if checked.is_some_and(|s| s & SUPPORT_PRESENT == 0) {
+        REFUSED.store(pair, Ordering::Relaxed);
+        static WARNED_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+        if !WARNED_UNSUPPORTED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                color_space = want.0,
+                format = format.0,
+                support,
+                "HDR: swap chain cannot present this colour space; staying as it is"
+            );
+        }
+        return;
+    }
     // SAFETY: as above.
     match unsafe { swap_chain.SetColorSpace1(want) } {
         Ok(()) => {
@@ -257,6 +284,7 @@ pub(crate) fn show_color_space(
             *current = want;
         }
         Err(e) => {
+            REFUSED.store(pair, Ordering::Relaxed);
             static WARNED: AtomicBool = AtomicBool::new(false);
             if !WARNED.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
@@ -264,7 +292,7 @@ pub(crate) fn show_color_space(
                     color_space = want.0,
                     format = format.0,
                     support,
-                    "HDR: swap chain colour space not set (asked again each present, said once)"
+                    "HDR: swap chain colour space not set (not asked again until the plane or format changes)"
                 );
             }
         }

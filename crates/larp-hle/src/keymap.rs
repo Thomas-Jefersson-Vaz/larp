@@ -636,6 +636,12 @@ pub(crate) fn route_param(key: u32, on: &[u32], prompts: &[(u32, u64)]) -> u32 {
     route_param_with(key, on, prompts, crate::input_state::player_bits())
 }
 
+/// The input context on while the title's script wheel (the character wheel
+/// `Alt` opens, on foot and in a vehicle) is shown: the one of the actions
+/// `INPUT_SHOW_SWITCH_CHARACTER`, `INPUT_SWITCH_CHARACTER` and `INPUT_SCRIPT_R*`
+/// (seen in the log: `?(0x4c3e62d7)` on beside `OnFoot` / `InVehicle`).
+const SCRIPT_WHEEL_CONTEXT: u32 = 0x4c3e_62d7;
+
 static STATE_ROUTE_LINES: AtomicU32 = AtomicU32::new(0);
 const STATE_ROUTE_LINES_MAX: u32 = 40;
 
@@ -648,13 +654,29 @@ const STATE_ROUTE_LINES_MAX: u32 = 40;
 /// holds with the contexts `on`, else the key.
 pub(crate) fn route_param_with(key: u32, on: &[u32], prompts: &[(u32, u64)], bits: u32) -> u32 {
     let aliases = aliases_of_key(key);
-    if let Some((alias, r)) = aliases.iter().find(|(_, r)| r.holds_state(on, bits)) {
+    // The title's script wheel (the character wheel `Alt` opens) is on: its
+    // "Confirm" is the right button as `INPUT_SCRIPT_RRIGHT`, which is not on
+    // a state route's exclusive alias. In the car the state routes (aim armed,
+    // lock on unarmed) would take the press first, so they stand down while
+    // the wheel is on and the button goes as itself, as it does on foot.
+    let script_wheel = on.contains(&SCRIPT_WHEEL_CONTEXT);
+    if script_wheel
+        && aliases.iter().any(|(_, r)| r.state.is_some())
+        && STATE_ROUTE_LINES.fetch_add(1, Ordering::Relaxed) < STATE_ROUTE_LINES_MAX
+    {
+        tracing::info!(
+            "route by state: key={} stands down, the script wheel ({SCRIPT_WHEEL_CONTEXT:#x}) is on",
+            key_name(key)
+        );
+    }
+    if let Some((alias, r)) = aliases.iter().find(|(_, r)| !script_wheel && r.holds_state(on, bits)) {
         if STATE_ROUTE_LINES.fetch_add(1, Ordering::Relaxed) < STATE_ROUTE_LINES_MAX {
             tracing::info!(
-                "route by state: key={} -> {alias:#x} ({}; state {})",
+                "route by state: key={} -> {alias:#x} ({}; state {}; contexts on {:08x?})",
                 key_name(key),
                 r.text(),
-                crate::input_state::bits_text(bits)
+                crate::input_state::bits_text(bits),
+                on
             );
         }
         return *alias;
@@ -2071,6 +2093,11 @@ mod tests {
         assert_eq!(route_param_with(MOUSE_RIGHT, &[ON_FOOT], &[], PLAY | ARMED), MOUSE_RIGHT, "on foot: the button itself");
         assert_eq!(route_param_with(MOUSE_RIGHT, &[ON_FOOT], &[], PLAY), MOUSE_RIGHT);
         assert_eq!(route_param_with(KEY_UP, &car, &[], PLAY | ARMED), KEY_UP);
+        // The script wheel (`Alt`) is on in the car: the button confirms, it goes as itself.
+        let wheel = [IN_VEHICLE, SCRIPT_WHEEL_CONTEXT];
+        assert_eq!(route_param_with(MOUSE_RIGHT, &wheel, &[], PLAY | ARMED), MOUSE_RIGHT);
+        assert_eq!(route_param_with(MOUSE_RIGHT, &wheel, &[], PLAY), MOUSE_RIGHT);
+        assert_eq!(route_param_with(MOUSE_RIGHT, &car, &[], PLAY | ARMED), aim, "wheel off: unchanged");
         // The release goes where the press went (the tests' state: not read, unarmed).
         let memory = RouteMemory::new();
         assert_eq!(memory.param(MOUSE_RIGHT, true, &car, &[]), interact);

@@ -522,11 +522,21 @@ fn focus_existing_larp_window() {
 
 /// Ensures only one live game instance of `larp` runs at a time per user session.
 /// Returns `None` if another instance already owns the mutex (bringing its window to the front).
-pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+/// A relaunch (`relaunched`) keeps trying for 10 s first: the process it replaces
+/// may still be closing while it holds the mutex.
+pub fn acquire_single_instance(relaunched: bool) -> Option<SingleInstanceGuard> {
     if std::env::var("LARP_ALLOW_MULTI_INSTANCE").as_deref() == Ok("1") {
         return Some(SingleInstanceGuard(std::ptr::null_mut()));
     }
     let name: Vec<u16> = "Local\\LarpSingleGameInstance\0".encode_utf16().collect();
+    if relaunched {
+        for _ in 0..100 {
+            if let Ok(Some(guard)) = try_acquire_named_mutex(&name) {
+                return Some(guard);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
     match try_acquire_named_mutex(&name) {
         Ok(Some(guard)) => Some(guard),
         Ok(None) => {
@@ -561,15 +571,16 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
 }
 
 /// In a relaunched `larp`: waits (30 s at most) for the process it
-/// replaces to be gone, so the two never share the title's files.
-pub fn wait_for_previous() {
+/// replaces to be gone, so the two never share the title's files. Returns
+/// whether this process is a relaunch.
+pub fn wait_for_previous() -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
     let Some(handle) = std::env::var(RELAUNCHED_FROM)
         .ok()
         .and_then(|h| h.parse::<usize>().ok())
     else {
-        return;
+        return false;
     };
     // SAFETY: removing our own variable before any other thread reads it.
     unsafe { std::env::remove_var(RELAUNCHED_FROM) };
@@ -579,6 +590,7 @@ pub fn wait_for_previous() {
         WaitForSingleObject(handle, 30_000);
         CloseHandle(handle);
     }
+    true
 }
 
 fn end() {

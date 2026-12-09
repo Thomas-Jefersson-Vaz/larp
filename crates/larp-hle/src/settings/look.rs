@@ -335,6 +335,32 @@ fn keybind_group_title(group: &str) -> &'static str {
     }
 }
 
+/// Lower case, without the accents of the Latin letters (`Veículo` -> `veiculo`).
+fn fold_search(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ą' => 'a',
+            'ç' | 'ć' | 'č' => 'c',
+            'ď' => 'd',
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ę' | 'ě' => 'e',
+            'ğ' => 'g',
+            'ì' | 'í' | 'î' | 'ï' | 'ı' | 'ī' => 'i',
+            'ł' => 'l',
+            'ñ' | 'ń' | 'ň' => 'n',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' => 'o',
+            'ř' => 'r',
+            'ś' | 'š' | 'ş' => 's',
+            'ť' => 't',
+            'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' => 'u',
+            'ý' | 'ÿ' => 'y',
+            'ź' | 'ż' | 'ž' => 'z',
+            'ё' => 'е',
+            other => other,
+        })
+        .collect()
+}
+
 fn matches_keybind_search(b: &crate::keymap::Binding, query: &str) -> bool {
     let query = query.trim();
     if query.is_empty() {
@@ -344,10 +370,8 @@ fn matches_keybind_search(b: &crate::keymap::Binding, query: &str) -> bool {
     let group_label = t(keybind_group_title(&b.group));
     let k0 = b.keys[0].map(crate::keymap::pretty_key).unwrap_or_default();
     let k1 = b.keys[1].map(crate::keymap::pretty_key).unwrap_or_default();
-    let haystack = format!("{pretty} {} {} {group_label} {k0} {k1}", b.id, b.group).to_ascii_lowercase();
-    query
-        .split_whitespace()
-        .all(|tok| haystack.contains(&tok.to_ascii_lowercase()))
+    let haystack = fold_search(&format!("{pretty} {} {} {group_label} {k0} {k1}", b.id, b.group));
+    query.split_whitespace().all(|tok| haystack.contains(&fold_search(tok)))
 }
 
 fn keybinds_tab(query: &str) -> Tab {
@@ -397,7 +421,9 @@ pub(super) fn handle_search_keys(s: &mut State, fresh_vks: &[u8], held_vks: &[u8
     s.menu.look.row.resize(n, 0);
     if !s.menu.look.keybind_searching {
         let ctrl_held = held_vks.iter().any(|&vk| matches!(vk, 0x11 | 0xA2 | 0xA3));
-        let start_search = fresh_vks.contains(&0xBF) || (ctrl_held && fresh_vks.contains(&0x46));
+        // `/` of the US layout (`0xBF`), of ABNT2 (`0xC1`) and the numpad's (`0x6F`).
+        let slash = fresh_vks.iter().any(|vk| matches!(vk, 0xBF | 0xC1 | 0x6F));
+        let start_search = slash || (ctrl_held && fresh_vks.contains(&0x46));
         if start_search {
             s.menu.look.keybind_searching = true;
             s.menu.look.row[tab] = 0;
@@ -703,7 +729,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                         if let Ok(()) = crate::keymap::reset(&b.id) {
                             let _ = crate::keymap::apply();
                             let _ = crate::keymap::save();
-                            s.menu.note = Some(format!("Reset {} to default.", crate::keymap::pretty_action(&b.id)));
+                            s.menu.note = Some(larp_core::i18n::format(
+                                "look.keybinds.note.reset_one",
+                                &[&crate::keymap::pretty_action(&b.id)],
+                            ));
                         }
                     } else if act & CONFIRM != 0 {
                         let slot = s.menu.look.keybind_slot & 1;
@@ -2475,6 +2504,12 @@ mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    #[test]
+    fn search_folds_accents_and_case() {
+        assert_eq!(fold_search("Veículo Ação ÇÜ"), "veiculo acao cu");
+        assert_eq!(fold_search("LMB"), "lmb");
     }
 
     #[test]

@@ -261,10 +261,10 @@ fn main() -> Result<()> {
             title_args,
         } => {
             // Wait for any relaunching parent to exit cleanly before acquiring the session lock.
-            larp_hle::modules::lifecycle::wait_for_previous();
+            let relaunched = larp_hle::modules::lifecycle::wait_for_previous();
             #[cfg(windows)]
             let _single_instance = if execute {
-                match larp_hle::modules::lifecycle::acquire_single_instance() {
+                match larp_hle::modules::lifecycle::acquire_single_instance(relaunched) {
                     Some(guard) => Some(guard),
                     None => return Ok(()),
                 }
