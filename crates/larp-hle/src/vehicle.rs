@@ -423,10 +423,26 @@ unsafe fn in_play(base: usize) -> bool {
     }
 }
 
-/// Where the local player sits: none on foot, out of play, or when no feature
-/// that reads it is on (keyboard driving, the auto-center switch, the flight mouse).
-/// Every read goes through `crate::memcheck` ([`rd`]); a refused one is
-/// `None` (not the pilot).
+/// Lets [`seat`], [`playing`] and [`is_cinematic_camera_active`] read the
+/// image at `base` for a reader that is not one of this module's options
+/// (`crate::fov`).
+///
+/// # Safety
+/// `base` is the mapped build 1.0.2.1 image.
+pub unsafe fn know_image(base: usize) {
+    BASE.store(base, Ordering::Release);
+}
+
+/// The title is in play: no front end, pause or map.
+pub fn playing() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: `BASE` is set only for build 1.0.2.1 (`know_image` and this
+    // module's options); `in_play` reads its globals through `crate::memcheck`.
+    base != 0 && unsafe { in_play(base) }
+}
+
+/// Where the local player sits: none on foot, out of play, or when neither
+/// feature nor another reader ([`know_image`]) is on.
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     let base = BASE.load(Ordering::Acquire);

@@ -274,6 +274,12 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    // The vignette switch (F10), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::screenfx::install(&hash, image.base()) };
+    // The gameplay camera's field of view (F10), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::fov::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -1046,25 +1052,6 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
-        ("hdr", "LARP_HDR", |v| (v == "1").then_some("1")),
-        ("hdr_paper_white", "LARP_HDR_PAPER_WHITE", |v| match v {
-            "100" => Some("100"),
-            "120" => Some("120"),
-            "200" => Some("200"),
-            "250" => Some("250"),
-            "300" => Some("300"),
-            "400" => Some("400"),
-            _ => None,
-        }),
-        ("hdr_max_nits", "LARP_HDR_MAX_NITS", |v| match v {
-            "400" => Some("400"),
-            "600" => Some("600"),
-            "800" => Some("800"),
-            "1000" => Some("1000"),
-            "1500" => Some("1500"),
-            "2000" => Some("2000"),
-            _ => None,
-        }),
         ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
         ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
             "top-right" => Some("top-right"),

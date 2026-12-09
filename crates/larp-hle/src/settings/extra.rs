@@ -171,35 +171,6 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_DISPLAY_MODE"),
     },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LARP_STRETCH") },
-    Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("LARP_HDR") },
-    Start {
-        key: "hdr_paper_white",
-        store: Store::Menu,
-        values: &[
-            ("150", "150 nits"),
-            ("100", "100 nits"),
-            ("120", "120 nits"),
-            ("200", "200 nits"),
-            ("250", "250 nits"),
-            ("300", "300 nits"),
-            ("400", "400 nits"),
-        ],
-        first: Some("LARP_HDR_PAPER_WHITE"),
-    },
-    Start {
-        key: "hdr_max_nits",
-        store: Store::Menu,
-        values: &[
-            ("auto", "menu.choice.auto"),
-            ("400", "400 nits"),
-            ("600", "600 nits"),
-            ("800", "800 nits"),
-            ("1000", "1000 nits"),
-            ("1500", "1500 nits"),
-            ("2000", "2000 nits"),
-        ],
-        first: Some("LARP_HDR_MAX_NITS"),
-    },
     Start {
         key: "stream_budget",
         store: Store::Menu,
@@ -444,13 +415,6 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
         }
         println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
-        return;
-    }
-    if o.key == "hdr_paper_white" {
-        if let Ok(nits) = value.parse::<f32>() {
-            larp_gpu::hdr::set_paper_white(nits);
-        }
-        println!("settings       menu: hdr_paper_white -> {}", name(o.values[to].1));
         return;
     }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
@@ -791,7 +755,7 @@ pub fn shader_heap_is(read: Option<Option<u32>>) {
 /// nothing to say).
 fn heap_line(read: Option<Option<u32>>) -> Option<String> {
     Some(match read? {
-        None => "shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)".to_owned(),
+        None => "shader heap: 512 MiB, the driver's default".to_owned(),
         Some(mb) => format!("shader heap: {mb} MiB, from the driver profile"),
     })
 }
@@ -856,7 +820,7 @@ mod tests {
         assert_eq!(heap_line(None), None);
         assert_eq!(
             heap_line(Some(None)).as_deref(),
-            Some("shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)")
+            Some("shader heap: 512 MiB, the driver's default")
         );
         assert_eq!(heap_line(Some(Some(2048))).as_deref(), Some("shader heap: 2048 MiB, from the driver profile"));
     }
