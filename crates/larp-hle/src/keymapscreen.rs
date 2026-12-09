@@ -1400,6 +1400,15 @@ unsafe extern "C" fn text_site(db: *mut u64, key: u32, raw: u32, found_db: usize
     {
         return ours;
     }
+    let ctrl_key = CONTROLS_TAB_TEXT_KEY.load(Ordering::Acquire);
+    if ctrl_key != 0
+        && key == ctrl_key
+        && k3_live()
+        && keyboard_in_use()
+        && let Some(&ours) = ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+    {
+        return ours;
+    }
     // SAFETY: the title's lookup with its own caller's arguments.
     let entry = unsafe { std::mem::transmute::<usize, TextLookupFn>(base() + TEXT_LOOKUP)(db, key, raw, found_db) };
     if entry != 0 || key == 0 {
@@ -1716,6 +1725,9 @@ const CELL_CURRENT: usize = 0x34;
 /// The Controls tab is the one shown (the screen's update).
 static CONTROLS_SHOWN: AtomicBool = AtomicBool::new(false);
 const CONTROLS_TAB: u32 = 0x1b24_3adf;
+const TAB_ENTRY_TEXT: usize = 0x38;
+const CONTROLS_TAB_TEXT_DEFAULT: u32 = 0x67e1_9153;
+static CONTROLS_TAB_TEXT_KEY: AtomicU32 = AtomicU32::new(CONTROLS_TAB_TEXT_DEFAULT);
 /// The title's last input (`[0xab7b114]`, `{param << 8 | device}`).
 const LAST_INPUT_FRAME: usize = 0x0ab7_b114;
 
@@ -1879,6 +1891,13 @@ unsafe extern "C" fn register_site(provider: usize) -> u64 {
     // `crate::memcheck`'s checked copies, on the title's thread.
     unsafe {
         let base = base();
+        if ACTIVE.load(Ordering::Acquire) && k3_live() {
+            learn_title_language();
+            let ctrl_key = CONTROLS_TAB_TEXT_KEY.load(Ordering::Acquire);
+            if ctrl_key != 0 {
+                set_text(ctrl_key, &say("button"), true);
+            }
+        }
         // SAFETY: the title's function (or the detour in front of it) with its
         // own caller's argument.
         let r = std::mem::transmute::<usize, RegisterAllFn>(base + REGISTER_ALL)(provider);
@@ -1886,6 +1905,19 @@ unsafe extern "C" fn register_site(provider: usize) -> u64 {
         PAGE_ACTIVE.store(false, Ordering::Release);
         PAGE_OPEN.store(false, Ordering::Release);
         PAGE_CLOSE.store(false, Ordering::Release);
+        if ACTIVE.load(Ordering::Acquire) && provider != 0 {
+            if let Some(idx) = tab_index(provider, CONTROLS_TAB)
+                && let Some(data) = peek::<usize>(provider + TABS_DATA)
+                && let Some(tab_ptr) = peek::<usize>(data + idx as usize * 8)
+                && let Some(actual_key) = peek::<u32>(tab_ptr + TAB_ENTRY_TEXT).filter(|&k| k != 0)
+            {
+                CONTROLS_TAB_TEXT_KEY.store(actual_key, Ordering::Release);
+                if k3_live() {
+                    learn_title_language();
+                    set_text(actual_key, &say("button"), true);
+                }
+            }
+        }
         if (*OWN_TAB || wide_on()) && ACTIVE.load(Ordering::Acquire) && provider != 0 {
             learn_title_language();
             let words = say("title");
