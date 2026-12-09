@@ -9,7 +9,7 @@
     "de-LU"
   ],
   "messages": {
-    "advisor.nv_heap_fix": "[advisor] Einmalig in einer Administrator-PowerShell beheben: larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_fix": "[advisor] Einmalig in einer Administrator-PowerShell beheben: {0}",
     "advisor.nv_heap_warn": "[advisor] Der NVIDIA-Shader-Heap steht auf Standard 512 MiB (kann 0x887A0005 Device-Lost-Abstürze auslösen).",
     "advisor.ram_below_rated": "[advisor] Desktop-RAM läuft mit {0} MT/s (Nennwert {1} MT/s — XMP/EXPO ist im BIOS offenbar aus).",
     "controls.about.keyboard_driving": "Wenn aktiviert, steuern W/S Gas und Bremse in Autos, Booten und Motorrädern. Ein Neustart des Spiels ist erforderlich.",
@@ -214,8 +214,8 @@
     "look.start.fg_backend.label": "Takt der Bildgenerierung",
     "look.start.fixed": "Durch Umgebung oder Befehlszeile festgelegt: hier nicht geändert.",
     "look.start.fixed_by": "Durch {0} festgelegt: die Wahl im Menü wird nicht verwendet.",
-    "look.start.graphics_preset.about": "Wendet eine vollständige, umkehrbare Grafikvoreinstellung (Ultraniefrig bis Ultra) auf Upscaling, Texturen, Beleuchtung, Schatten, Reflexionen, Wasser, Volumetrik und Weltdetails an.",
-    "look.start.graphics_preset.label": "Grafikvoreinstellung",
+    "look.start.graphics_preset.about": "Wendet ein umkehrbares Grafikprofil an: Upscaling-Modus Ultra Performance und Texturdetails zwei Stufen niedriger. Auflösung, Frame Generation, Speicherbudgets und andere Einstellungen bleiben unverändert. A wendet an oder stellt die vorherigen Werte wieder her.",
+    "look.start.graphics_preset.label": "Leistungsprofil",
     "look.start.group_lighting.about": "Stellt alle Beleuchtungsoptionen gemeinsam ein (Beleuchtung, GI, Transmission, Subsurface, Tageszeit, Volumetrik-/Wasserlicht, Lens Flares).",
     "look.start.group_lighting.label": "Gruppe: Beleuchtung",
     "look.start.group_reflections.about": "Stellt alle Reflexionsoptionen gemeinsam ein (Reflexionen, Spiegel, SSRO, Wasser-SSR).",

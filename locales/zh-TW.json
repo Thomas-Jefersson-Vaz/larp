@@ -8,7 +8,7 @@
     "zh-CHT"
   ],
   "messages": {
-    "advisor.nv_heap_fix": "[advisor] 請在系統管理員 PowerShell 中執行一次修復：larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_fix": "[advisor] 請在系統管理員 PowerShell 中執行一次修復：{0}",
     "advisor.nv_heap_warn": "[advisor] NVIDIA 著色器堆積仍為預設 512 MiB（可能導致 0x887A0005 裝置遺失當機）。",
     "advisor.ram_below_rated": "[advisor] 桌面記憶體目前運行於 {0} MT/s（額定 {1} MT/s，BIOS 中可能未開啟 XMP/EXPO）。",
     "controls.about.keyboard_driving": "啟用後，W/S 控制汽車、船隻和機車的油門與煞車。需要重新啟動遊戲。",
@@ -213,8 +213,8 @@
     "look.start.fg_backend.label": "影格生成節奏",
     "look.start.fixed": "已由環境變數或命令列固定：此處不變更。",
     "look.start.fixed_by": "已由 {0} 固定：不使用選單中的選擇。",
-    "look.start.graphics_preset.about": "一次套用可復原的完整畫面預設（極低至極高），涵蓋升頻比例、紋理、光照、陰影、反射、水面、體積效果與世界細節。",
-    "look.start.graphics_preset.label": "畫面預設",
+    "look.start.graphics_preset.about": "套用可復原的圖形效能預設：超高效能縮放，並將材質細節降低兩級。不會變更解析度、影格生成、記憶體預算或其他設定。按 A 套用預設或還原先前的數值。",
+    "look.start.graphics_preset.label": "效能預設",
     "look.start.group_lighting.about": "統一調整所有光照相關設定。",
     "look.start.group_lighting.label": "群組：光照",
     "look.start.group_reflections.about": "統一調整所有反射與鏡面設定。",

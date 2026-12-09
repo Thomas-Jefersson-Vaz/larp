@@ -6,7 +6,7 @@
     "en-GB"
   ],
   "messages": {
-    "advisor.nv_heap_fix": "[advisor] Fix once from an Administrator PowerShell: larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_fix": "[advisor] Fix once from an Administrator PowerShell: {0}",
     "advisor.nv_heap_warn": "[advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).",
     "advisor.ram_below_rated": "[advisor] Desktop RAM is running at {0} MT/s (rated {1} MT/s — XMP/EXPO appears off in BIOS).",
     "controls.about.keyboard_driving": "When enabled, W/S control throttle and brake in cars, boats and bikes. Requires a game restart.",
@@ -211,8 +211,8 @@
     "look.start.fg_backend.label": "Frame generation pacing",
     "look.start.fixed": "Fixed by the environment or the command line: not changed here.",
     "look.start.fixed_by": "Fixed by {0}: the menu’s choice is not used.",
-    "look.start.graphics_preset.about": "Applies a full reversible graphics preset (Ultra Low to Ultra) across upscaler scale, textures, lighting, shadows, reflections, water, volumetrics, and world detail. Keeps resolution, FPS cap, and frame generation unchanged.",
-    "look.start.graphics_preset.label": "Graphics preset",
+    "look.start.graphics_preset.about": "Applies a reversible graphics preset: ultra-performance upscaling and textures two levels down. It leaves resolution, frame generation, memory budgets and other settings unchanged. Press A to apply or restore the previous values.",
+    "look.start.graphics_preset.label": "Performance preset",
     "look.start.group_lighting.about": "Sets all lighting settings together (lighting quality, global illumination, alpha transmission, subsurface scattering, time-of-day, volumetric/water lighting, lens flares).",
     "look.start.group_lighting.label": "Lighting group",
     "look.start.group_reflections.about": "Sets all reflection settings together (reflection quality, mirror quality, SSRO samples, water SSR and resolution).",

@@ -5,7 +5,7 @@
     "pl-PL"
   ],
   "messages": {
-    "advisor.nv_heap_fix": "[advisor] Napraw jednorazowo w PowerShell uruchomionym jako administrator: larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_fix": "[advisor] Napraw jednorazowo w PowerShell uruchomionym jako administrator: {0}",
     "advisor.nv_heap_warn": "[advisor] Sterta shaderów NVIDIA ma domyślne 512 MiB (może powodować awarie 0x887A0005 Device Lost).",
     "advisor.ram_below_rated": "[advisor] Pamięć RAM działa z prędkością {0} MT/s (znamionowa {1} MT/s — XMP/EXPO w BIOS-ie wygląda na wyłączone).",
     "controls.about.keyboard_driving": "Po włączeniu W/S sterują gazem i hamulcem w samochodach, łodziach i motocyklach. Wymaga ponownego uruchomienia gry.",
@@ -210,8 +210,8 @@
     "look.start.fg_backend.label": "Wyświetlanie generowanych klatek",
     "look.start.fixed": "Ustawione przez środowisko lub wiersz poleceń: nie można tego zmienić tutaj.",
     "look.start.fixed_by": "Ustawione przez {0}: wybór z menu nie jest używany.",
-    "look.start.graphics_preset.about": "Stosuje pełny, odwracalny profil graficzny (od Ultra niskich do Ultra) dla skalowania, tekstur, oświetlenia, cieni, odbić, wody, wolumetrii i detali świata.",
-    "look.start.graphics_preset.label": "Ustawienie grafiki",
+    "look.start.graphics_preset.about": "Włącza odwracalny profil grafiki: skalowanie w trybie ultra wydajności i tekstury o dwa poziomy niżej. Nie zmienia rozdzielczości, generowania klatek, budżetów pamięci ani innych ustawień. Naciśnij A, aby zastosować profil lub przywrócić poprzednie wartości.",
+    "look.start.graphics_preset.label": "Profil wydajności",
     "look.start.group_lighting.about": "Ustawia wszystkie opcje oświetlenia naraz.",
     "look.start.group_lighting.label": "Grupa: Oświetlenie",
     "look.start.group_reflections.about": "Ustawia wszystkie opcje odbić i luster naraz.",
