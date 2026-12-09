@@ -146,7 +146,7 @@
 //! `0x23a5790` and `0x37580d0`, which this module calls (their bytes after
 //! the detour's jump are compared). GPL-3.0, like the other input modules.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -421,6 +421,14 @@ const SECTION_SIZE: usize = 0x20;
 const ROW_KIND: usize = 0x48;
 const ROW_VALUE: usize = 0x4c;
 const KIND_OURS: u32 = 0x4b4d_0001;
+/// `0x238fb50(&field, value)`: stores `u32` at `field` and publishes the change
+/// to `DataBindingManager` (`[0x09e24da8]`) with flags `2`.
+const PUBLISH_U32: usize = 0x0238_fb50;
+const PUBLISH_U32_CODE: [u8; 23] = [
+    0x4c, 0x8b, 0x05, 0x51, 0x52, 0xa9, 0x07, 0x4d, 0x85, 0xc0, 0x74, 0x0b,
+    0x41, 0xb9, 0x02, 0x00, 0x00, 0x00, 0xe9, 0x19, 0xdc, 0xf3, 0xff,
+];
+type PublishU32Fn = unsafe extern "C" fn(usize, u32);
 /// The classes a row of ours is checked against before anything is
 /// written in it: the preview row `0x239e1f0` makes (`0x239fbf0`), the
 /// `GeneralInfo` row `0x239fb60` makes (type id at `+0x34`).
@@ -2001,6 +2009,12 @@ fn row_key(i: u32) -> u32 {
 fn desc_key(i: u32) -> u32 {
     joaat(&format!("larp_km_desc_{i}"))
 }
+fn row_key_for(i: u32, alt: bool) -> u32 {
+    if alt { joaat(&format!("larp_km_row_{i}_b")) } else { row_key(i) }
+}
+fn desc_key_for(i: u32, alt: bool) -> u32 {
+    if alt { joaat(&format!("larp_km_desc_{i}_b")) } else { desc_key(i) }
+}
 fn section_key(g: &str) -> u32 {
     joaat(&format!("larp_km_section_{g}"))
 }
@@ -2305,29 +2319,36 @@ fn desc_words(i: u32) -> String {
     )
 }
 
+static DIRTY_ROWS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static DIRTY_ALL: AtomicBool = AtomicBool::new(false);
+static ROW_PARITY: LazyLock<Mutex<HashMap<u32, bool>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static PUBLISH_OK: AtomicU8 = AtomicU8::new(0);
+
 /// Our texts of a row, again, without a rebuild of the tab (the slot's
-/// selection and the focus: the text objects read our entries' words).
+/// selection and the focus: the text objects read our entries' words, and
+/// `publish_dirty_rows` pushes an alternating key hash so Scaleform repaints live).
 fn refresh_text(i: u32) {
+    let alt = *ROW_PARITY.lock().unwrap_or_else(|e| e.into_inner()).get(&i).unwrap_or(&false);
     // SAFETY: existing entries only (no lookup).
     unsafe {
-        set_text(row_key(i), &row_words(i), false);
-        // The keys on the right (`crate::keymaprow::desc_value`): the
-        // selected key's brackets follow the focus, the arrows and the mouse.
+        set_text(row_key_for(i, alt), &row_words(i), false);
         if crate::keymaprow::desc_value() {
-            set_text(desc_key(i), &desc_words(i), false);
+            set_text(desc_key_for(i, alt), &desc_words(i), false);
         }
     }
+    DIRTY_ROWS.lock().unwrap_or_else(|e| e.into_inner()).insert(i);
 }
 
 /// Our texts of a row, again (after a change: the input thread).
 fn refresh_row(i: u32) {
+    let alt = *ROW_PARITY.lock().unwrap_or_else(|e| e.into_inner()).get(&i).unwrap_or(&false);
     // SAFETY: existing entries only (no lookup).
     unsafe {
-        set_text(row_key(i), &row_words(i), false);
-        set_text(desc_key(i), &desc_words(i), false);
+        set_text(row_key_for(i, alt), &row_words(i), false);
+        set_text(desc_key_for(i, alt), &desc_words(i), false);
     }
-    // The native row's fields are published by its slot 9 when the list
-    // binds it again (`crate::keymaprow` step 3): a rebuild.
+    DIRTY_ROWS.lock().unwrap_or_else(|e| e.into_inner()).insert(i);
+    // Optional full tab rebuild (disabled by default to preserve focus and scroll).
     if *REBUILD_ON_CHANGE || crate::keymaprow::desc_value() {
         REBUILD.store(true, Ordering::Release);
     }
@@ -2350,6 +2371,91 @@ fn refresh_all() {
         refresh_row(i);
     }
     refresh_row(RESTORE_ROW);
+    DIRTY_ALL.store(true, Ordering::Release);
+}
+
+/// On the UI thread inside [`screen_update_hook`]: publishes updated `Label`
+/// and `Description` text keys via `DataBindingManager` (`0x238fb50`) so the
+/// focused row repaints immediately without moving focus or rebuilding the tab.
+///
+/// # Safety
+/// `list` must be the live UI list on the UI thread with valid `base`.
+unsafe fn publish_dirty_rows(base: usize, list: usize) {
+    let dirty_all = DIRTY_ALL.swap(false, Ordering::AcqRel);
+    let dirty = std::mem::take(&mut *DIRTY_ROWS.lock().unwrap_or_else(|e| e.into_inner()));
+    if !dirty_all && dirty.is_empty() {
+        return;
+    }
+    let ok = match PUBLISH_OK.load(Ordering::Acquire) {
+        1 => true,
+        2 => false,
+        _ => {
+            let matched = bytes_match(base, PUBLISH_U32, &PUBLISH_U32_CODE);
+            PUBLISH_OK.store(if matched { 1 } else { 2 }, Ordering::Release);
+            if !matched && say_once("publish mismatch") {
+                tracing::warn!("keymap screen: 0x238fb50 (DataBindingManager u32 publish) bytes do not match build 1.0.2.1; live row repaint skipped");
+            }
+            matched
+        }
+    };
+    if !ok || list == 0 {
+        return;
+    }
+    // SAFETY: reading list sections & row pointers inside the UI thread's screen update.
+    unsafe {
+        let Some(sec_count) = peek::<u32>(list + LIST_SECTION_COUNT).filter(|&c| c <= 64) else {
+            return;
+        };
+        let Some(sec_ptr) = peek::<usize>(list + LIST_SECTIONS).filter(|&p| p != 0) else {
+            return;
+        };
+        let publish = std::mem::transmute::<usize, PublishU32Fn>(base + PUBLISH_U32);
+        let mut published = 0u32;
+        for s in 0..sec_count as usize {
+            let sec = sec_ptr + s * SECTION_SIZE;
+            let Some(row_count) = peek::<u32>(sec + 4).filter(|&c| c <= 1024) else {
+                continue;
+            };
+            let Some(rows_ptr) = peek::<usize>(sec + 8).filter(|&p| p != 0) else {
+                continue;
+            };
+            for r in 0..row_count as usize {
+                let Some(row) = peek::<usize>(rows_ptr + r * 8).filter(|&p| p != 0) else {
+                    continue;
+                };
+                if !peek::<usize>(row).is_some_and(crate::keymaprow::is_row_vtable)
+                    || peek::<u32>(row + ROW_KIND) != Some(KIND_OURS)
+                {
+                    continue;
+                }
+                let Some(i) = peek::<u32>(row + ROW_VALUE) else {
+                    continue;
+                };
+                if !dirty_all && !dirty.contains(&i) {
+                    continue;
+                }
+                let alt = {
+                    let mut map = ROW_PARITY.lock().unwrap_or_else(|e| e.into_inner());
+                    let next = !map.get(&i).copied().unwrap_or(false);
+                    map.insert(i, next);
+                    next
+                };
+                let lk = row_key_for(i, alt);
+                let dk = desc_key_for(i, alt);
+                set_text(lk, &row_words(i), true);
+                set_text(dk, &desc_words(i), true);
+                publish(row + ROW_LABEL, lk);
+                publish(row + ROW_DESCRIPTION, dk);
+                published += 1;
+            }
+        }
+        if published > 0 && say_once("live publish") {
+            tracing::info!(
+                published,
+                "keymap screen: K4 published live row Label/Description via DataBindingManager (0x238fb50) without tab rebuild"
+            );
+        }
+    }
 }
 
 /// The rows' pool has a free element.
@@ -2382,6 +2488,9 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
     // and objects read out of them or of its image, read through
     // `crate::memcheck`'s checked copies, on the title's thread.
     unsafe {
+        ROW_PARITY.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        DIRTY_ROWS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        DIRTY_ALL.store(false, Ordering::Release);
         let base = base();
         // SAFETY: the title's functions (bytes compared at install).
         let (add_section, add_row, general_info, count_visible) = {
@@ -3070,6 +3179,7 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
                 refresh_text(focused as u32);
             }
         }
+        publish_dirty_rows(base, list);
         take_pending_click(focused);
         if before_focus != focused && focused != NONE {
             let what = if focused == i64::from(RESTORE_ROW) { "restore defaults".to_owned() } else { row_id(focused as usize).unwrap_or_default() };
@@ -4522,5 +4632,13 @@ mod tests {
         assert!(!rebuild_on_change_value(Some("live")));
         assert!(rebuild_on_change_value(Some("rebuild")));
         assert!(rebuild_on_change_value(Some(" REBUILD ")));
+    }
+
+    #[test]
+    fn alternating_row_keys_are_distinct() {
+        for i in [0, 1, 291, RESTORE_ROW] {
+            assert_ne!(row_key_for(i, false), row_key_for(i, true));
+            assert_ne!(desc_key_for(i, false), desc_key_for(i, true));
+        }
     }
 }
