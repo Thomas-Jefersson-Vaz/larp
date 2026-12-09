@@ -172,6 +172,9 @@ pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8;
 enum Content {
     Panel(Panel),
     Painted(Painter),
+    /// Painted at its own size and scaled by the overlay's shader to fill
+    /// the output, its shape kept ([`show_stretched_painted`]).
+    Stretched(Painter),
 }
 
 static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
@@ -211,6 +214,13 @@ pub fn show(panel: Panel) {
 /// paints for the output (called again on each show and output change).
 pub fn show_painted(painter: Painter) {
     put_content(Place::Middle, Content::Painted(painter));
+}
+
+/// Shows a painted picture scaled to fill the output, its shape kept. The
+/// picture is uploaded at its own size and the overlay's shader scales it,
+/// so callers need not build an output-sized image for every update.
+pub fn show_stretched_painted(painter: Painter) {
+    put_content(Place::Middle, Content::Stretched(painter));
 }
 
 /// Shows no panel in the middle from the next present on.
@@ -424,6 +434,9 @@ pub(crate) struct Picture {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) pixels: Vec<[u8; 3]>,
+    /// The size it is drawn at: its own, or larger where the blend pass
+    /// scales a stretched picture on the card.
+    pub(crate) draw_size: (u32, u32),
     /// A painted picture's own pixels with their alpha: blended over the
     /// frame where the pass for it can be made (`blend`).
     pub(crate) rgba: Option<Vec<[u8; 4]>>,
@@ -597,6 +610,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         width,
         height,
         pixels,
+        draw_size: (width, height),
         rgba: None,
     }
 }
@@ -702,18 +716,29 @@ fn picture(
         }
         (*number, panel.clone())
     };
+    let stretched = matches!(&panel, Content::Stretched(_));
     match panel {
         Content::Panel(panel) => {
             let (picture, inset) = draw(&panel)?;
             Some((number, picture, inset))
         }
-        Content::Painted(paint) => {
+        Content::Painted(paint) | Content::Stretched(paint) => {
             let (width, height, pixels) = paint(output.0, output.1)?;
             if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
                 return None;
             }
             let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
+            if stretched {
+                // The largest size of the picture's shape inside the output.
+                let draw_size = if u64::from(output.0) * u64::from(height) <= u64::from(output.1) * u64::from(width) {
+                    (output.0, (u64::from(output.0) * u64::from(height) / u64::from(width)) as u32)
+                } else {
+                    ((u64::from(output.1) * u64::from(width) / u64::from(height)) as u32, output.1)
+                };
+                let picture = Picture { width, height, pixels: rgb, draw_size, rgba: Some(pixels) };
+                return Some((number, picture, 0));
+            }
+            let picture = Picture { width, height, pixels: rgb, draw_size: (width, height), rgba: Some(pixels) };
             Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
         }
     }
@@ -780,7 +805,7 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
         Some(rgba) => rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect(),
         None => resample(&picture.pixels, (w, h), (nw, nh)),
     };
-    Picture { width: nw as u32, height: nh as u32, pixels, rgba }
+    Picture { width: nw as u32, height: nh as u32, draw_size: (nw as u32, nh as u32), pixels, rgba }
 }
 
 /// How much narrower (or lower) a panel is drawn on an output `width` x `height`, so that
@@ -812,8 +837,8 @@ mod blend {
     use crate::host::{Host, transition};
 
     const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
-cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; };
+#define RS "RootConstants(num32BitConstants=10, b0), SRV(t0)"
+cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; uint shown_w; uint shown_h; };
 ByteAddressBuffer picture : register(t0);
 static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
 static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
@@ -830,7 +855,8 @@ float4 corner(uint i : SV_VertexID) : SV_Position {
 float4 shade(float4 at : SV_Position) : SV_Target {
     // Kept inside the picture: helper lanes past its edge must not read
     // outside the buffer (a root view has no bounds check).
-    uint2 p = uint2(clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(wide, high) - 1));
+    uint2 local = uint2(clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(shown_w, shown_h) - 1));
+    uint2 p = min(local * uint2(wide, high) / max(uint2(shown_w, shown_h), 1), uint2(wide, high) - 1);
     uint word = picture.Load(p.y * pitch + p.x * 4);
     float4 c = float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255.0;
     if (linear_light != 0) {
@@ -944,6 +970,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         pitch: u32,
         at: (u32, u32),
         size: (u32, u32),
+        shown: (u32, u32),
     ) -> bool {
         if !takes(format) || at.0 >= width || at.1 >= height {
             return false;
@@ -953,12 +980,23 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         let rtv = host.rtv(0, Some(back), None);
         let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
         let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
-        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
+        let words = [
+            at.0,
+            at.1,
+            pitch,
+            linear,
+            size.0.max(1),
+            size.1.max(1),
+            pq,
+            crate::hdr::paper_white().to_bits(),
+            shown.0.max(1),
+            shown.1.max(1),
+        ];
         let rect = RECT {
             left: at.0 as i32,
             top: at.1 as i32,
-            right: (at.0 + size.0).min(width) as i32,
-            bottom: (at.1 + size.1).min(height) as i32,
+            right: (at.0 + shown.0).min(width) as i32,
+            bottom: (at.1 + shown.1).min(height) as i32,
         };
         // SAFETY: an open list; live resources; the pass lives as long as the process.
         unsafe {
@@ -1007,6 +1045,8 @@ mod copy {
         inset: u32,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
+        /// The size the picture is drawn at (`Picture::draw_size`).
+        draw_size: (u32, u32),
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -1118,7 +1158,7 @@ mod copy {
             let (w, h, rgba) = super::arrow(scale);
             let rgb = rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
             let picture = squeeze(
-                super::Picture { width: w, height: h, pixels: rgb, rgba: Some(rgba) },
+                super::Picture { width: w, height: h, draw_size: (w, h), pixels: rgb, rgba: Some(rgba) },
                 sq.0 as f32 / 4096.0,
                 sq.1 as f32 / 4096.0,
             );
@@ -1141,7 +1181,7 @@ mod copy {
         let d = drawn.as_ref()?;
         let x = ((at[0].clamp(0.0, 1.0) * width as f32) as u32).min(width - 1);
         let y = ((at[1].clamp(0.0, 1.0) * height as f32) as u32).min(height - 1);
-        super::blend::draw(host, list, back, format, (width, height), &d.buffer, d.pitch, (x, y), d.size)
+        super::blend::draw(host, list, back, format, (width, height), &d.buffer, d.pitch, (x, y), d.size, d.size)
             .then(|| d.buffer.clone())
     }
 
@@ -1165,7 +1205,7 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false, draw_size: (0, 0) });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -1203,6 +1243,7 @@ mod copy {
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
+                d.draw_size = picture.draw_size;
                 return blended(host, list, back, format, width, height, d, place);
             }
             d.blend = false;
@@ -1225,6 +1266,7 @@ mod copy {
             d.buffer = Some((resource, footprint));
             d.number = number;
             d.inset = inset;
+            d.draw_size = (picture.width, picture.height);
         }
         if d.blend {
             return blended(host, list, back, format, width, height, d, place);
@@ -1272,14 +1314,15 @@ mod copy {
     ) -> Option<ID3D12Resource> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
-        if f.Width > width || f.Height > height {
+        let shown = d.draw_size;
+        if shown.0 > width || shown.1 > height {
             return None;
         }
         let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Corner => super::panels::place(shown, (width, height), (14 * height).div_ceil(941)),
+            _ => ((width - shown.0) / 2, (height - shown.1) / 2),
         };
-        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
+        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height), shown)
             .then(|| buffer.clone())
     }
 

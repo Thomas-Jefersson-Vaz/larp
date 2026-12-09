@@ -1004,6 +1004,35 @@ pub fn holding_input() -> bool {
     make::holding_input()
 }
 
+/// Whether the title has been kept at its menu in this run, still kept or
+/// let go (`make::held_once`).
+pub fn held_once() -> bool {
+    make::held_once()
+}
+
+/// Keeps the pipelines' progress panel off the screen (`true`) or lets it
+/// show again: something else stands in for it (the startup video).
+pub fn hide_progress(hidden: bool) {
+    make::hide_progress(hidden);
+}
+
+/// The pipelines made of the batch being made, and of how many: the
+/// progress panel's count (`(0, 0)` with no batch being made).
+pub fn load_count() -> (u64, u64) {
+    make::load_count()
+}
+
+/// Shows "Loading", `percent`% and a bar at the top of the picture, over
+/// whatever shows in the middle (the startup video), until [`hide_load_bar`].
+pub fn show_load_bar(percent: u8) {
+    make::show_load_bar(percent);
+}
+
+/// Takes the load bar ([`show_load_bar`]) away.
+pub fn hide_load_bar() {
+    crate::overlay::hide_top();
+}
+
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {

@@ -31,6 +31,7 @@ mod playstation;
 mod ps5_trigger;
 mod script;
 mod sdl;
+mod startup_video;
 mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
@@ -206,6 +207,18 @@ const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
 
 /// Readings kept per device for next/previous lookups.
+/// Starts the startup video (`intro.mp4`, `LARP_STARTUP_VIDEO`) and arms the
+/// title's start-screen press, just before the title's code runs. `hash` and
+/// `base` are the title image's.
+pub fn start_startup_video(hash: &str, base: usize) {
+    startup_video::start(hash, base);
+}
+
+/// Whether the startup video is on (an `intro.mp4` to play).
+pub fn startup_video_on() -> bool {
+    startup_video::on()
+}
+
 const HISTORY: usize = 32;
 const POLL: Duration = Duration::from_millis(8);
 
@@ -1027,7 +1040,12 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let mut typed = if mapped { fallback(&keys) } else { PadState::default() };
+        // The title's start screen, passed for the player while the startup
+        // video plays (`startup_video::press_a`).
+        if !blocked && startup_video::press_a() {
+            typed.buttons |= A;
+        }
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
@@ -1055,6 +1073,15 @@ impl State {
         events: &mut Vec<Event>,
     ) {
         let slot = &mut self.slots[index];
+        if index == KEYBOARD {
+            let held = |value: Option<&Value>, vk: u8| {
+                matches!(value, Some(Value::Keys(keys)) if keys.iter().any(|key| key.virtual_key == vk))
+            };
+            let before = slot.history.back().map(|reading| &reading.value);
+            // Space or Esc skips the startup video.
+            startup_video::key_changed(held(before, 0x20), held(value.as_ref(), 0x20));
+            startup_video::key_changed(held(before, 0x1B), held(value.as_ref(), 0x1B));
+        }
         let was = slot.connected;
         slot.connected = value.is_some();
         if let Some(value) = value

@@ -597,20 +597,8 @@ struct SystemCommit {
 
 impl SystemCommit {
     fn sample() -> Option<Self> {
-        use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
-        let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
-        let mut info = PERFORMANCE_INFORMATION {
-            cb: size,
-            ..Default::default()
-        };
-        // SAFETY: the buffer and its size describe a writable PERFORMANCE_INFORMATION.
-        if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
-            return None;
-        }
-        Some(Self {
-            used: (info.CommitTotal as u64).saturating_mul(info.PageSize as u64),
-            limit: (info.CommitLimit as u64).saturating_mul(info.PageSize as u64),
-        })
+        let (used, limit) = crate::host::system_commit()?;
+        Some(Self { used, limit })
     }
 
     fn headroom(&self) -> u64 {
@@ -1478,6 +1466,7 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
 fn listed() {
+    HELD_ONCE.store(true, Ordering::Relaxed);
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
@@ -1577,6 +1566,16 @@ static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
 
+/// The title was held at its menu at some point of this run ([`held_once`]).
+static HELD_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title has been held at its menu in this run, still held or
+/// let go: seen by one who may not have asked while the hold lasted (the
+/// title's own threads, which wait for the pipelines while it does).
+pub(crate) fn held_once() -> bool {
+    HELD_ONCE.load(Ordering::Relaxed)
+}
+
 /// Whether the title gets no input yet: from its first creation of a
 /// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
 /// with the listed pipelines queued. The title's menu shows and its world
@@ -1588,6 +1587,14 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// are made beside the title.
 pub fn holding_input() -> bool {
     HOLD.load(Ordering::Relaxed)
+}
+
+/// The progress panel is kept off the screen ([`hide_progress`]).
+static PROGRESS_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Keeps the progress panel off the screen (`true`) or lets it show again.
+pub(crate) fn hide_progress(hidden: bool) {
+    PROGRESS_HIDDEN.store(hidden, Ordering::Relaxed);
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
@@ -1690,6 +1697,8 @@ fn progress() {
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
+            BATCH_MADE.store(made, Ordering::Relaxed);
+            BATCH_OF.store(of, Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
@@ -1740,6 +1749,12 @@ fn progress() {
             } else {
                 empty_since = None;
             }
+            if PROGRESS_HIDDEN.load(Ordering::Relaxed) {
+                if shown.take().is_some() {
+                    crate::overlay::hide_top();
+                }
+                continue;
+            }
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
                 crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
@@ -1751,6 +1766,42 @@ fn progress() {
         note_hold_ended();
         HOLD.store(false, Ordering::Relaxed);
     }
+}
+
+/// The batch the progress panel counts: made, and of how many ([`load_count`]).
+static BATCH_MADE: AtomicU64 = AtomicU64::new(0);
+static BATCH_OF: AtomicU64 = AtomicU64::new(0);
+
+/// The pipelines made of the batch being made, and of how many (the
+/// progress panel's count, `0 / 0` with no batch being made).
+pub(crate) fn load_count() -> (u64, u64) {
+    (BATCH_MADE.load(Ordering::Relaxed), BATCH_OF.load(Ordering::Relaxed))
+}
+
+/// The load bar shown over the startup video: "Loading", the percentage
+/// and a bar under them, at the top, in the progress panel's place.
+pub(crate) fn show_load_bar(percent: u8) {
+    use crate::overlay::{Band, Panel, Row, Span, Tone};
+    const COLUMNS: u16 = 40;
+    let percent = percent.min(100);
+    let count = format!("{percent}%");
+    let count_w = larp_core::i18n::display_width(&count) as u16;
+    let filled = (u32::from(percent) * u32::from(u16::MAX) / 100) as u16;
+    let panel = Panel {
+        columns: COLUMNS,
+        rows: vec![
+            Row {
+                band: Band::Plain,
+                spans: vec![
+                    Span { column: 0, text: larp_core::i18n::text("overlay.loading").into(), tone: Tone::Text },
+                    Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Value },
+                ],
+            },
+            Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
+        ],
+    }
+    .fit(COLUMNS);
+    crate::overlay::show_at_top(panel);
 }
 
 /// The progress panel: the count, and a bar under it, the panel widened

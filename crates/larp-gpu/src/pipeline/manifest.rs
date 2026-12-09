@@ -47,8 +47,9 @@ const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+/// runtime knobs, logging, stall and crash diagnostics, and this switch
+/// itself.
+const RUNTIME_ONLY: [&str; 19] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -64,6 +65,10 @@ const RUNTIME_ONLY: [&str; 15] = [
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    "LARP_STALL_S",
+    "LARP_STACKS",
+    "LARP_STACKS_AT_KILL",
+    "LARP_TITLE_WATCHDOG",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -375,8 +380,9 @@ struct Parts {
     driver: Option<u32>,
     blackwell: bool,
     /// What the static samplers' places in a name are this run
-    /// (`super::samplers::identity`): the list's, none, or this run's own.
-    samplers: &'static [u8],
+    /// (`super::samplers::identity`): the list's, as many of them as were
+    /// placed, or unordered.
+    samplers: Vec<u8>,
     /// The loaded D3D12 runtime's modules: path, size and time.
     modules: [Vec<u8>; 2],
     /// The `LARP_` and `VKD3D_` variables that may change a description.
@@ -400,7 +406,7 @@ impl Parts {
         driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
         driver.push(u8::from(self.blackwell));
         part(&driver);
-        part(self.samplers);
+        part(&self.samplers);
         for module in &self.modules {
             part(module);
         }
@@ -500,8 +506,8 @@ fn exe_hash() -> io::Result<[u8; 32]> {
     Ok(*hash.finalize().as_bytes())
 }
 
-/// The loaded module `name`: its path, size and modification time, or that
-/// it is not loaded.
+/// The loaded module `name`: its path and the bytes of its file, or that it
+/// is not loaded.
 fn module(name: &str) -> Vec<u8> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -525,15 +531,26 @@ fn module(name: &str) -> Vec<u8> {
     let path = PathBuf::from(OsString::from_wide(path));
     out.extend_from_slice(b": ");
     out.extend_from_slice(path.as_os_str().as_encoded_bytes());
-    match std::fs::metadata(&path) {
-        Ok(meta) => {
-            out.extend_from_slice(&meta.len().to_le_bytes());
-            let time = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-            out.extend_from_slice(&time.map_or(0, |t| t.as_nanos()).to_le_bytes());
+    match module_bytes(&path) {
+        Ok(identity) => {
+            out.push(1);
+            out.extend_from_slice(&identity);
         }
-        Err(e) => out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes()),
+        Err(e) => {
+            out.push(0);
+            out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes());
+        }
     }
     out
+}
+
+/// The bytes of the file at `path`, hashed: a replaced module changes this
+/// even when its size and modification time are put back.
+fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(&mut file)?;
+    Ok(*hash.finalize().as_bytes())
 }
 
 /// Whether the variable `key` may change what a pipeline is described as.
@@ -567,7 +584,7 @@ mod tests {
             replacements: [3; 32],
             driver: Some(61664),
             blackwell: false,
-            samplers: b"title places",
+            samplers: b"title places".to_vec(),
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
@@ -583,6 +600,34 @@ mod tests {
     }
 
     #[test]
+    fn a_module_is_identified_by_its_bytes() {
+        // A replaced module with the same size and time must change this.
+        let dir = std::env::temp_dir().join(format!("larp-module-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("module.dll");
+        std::fs::write(&path, b"abcd").unwrap();
+        let first = module_bytes(&path).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        std::fs::write(&path, b"abce").unwrap();
+        // The point of the test: the bytes change, the size and the time do
+        // not, so the old path/size/mtime identity would not see it.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        let second = module_bytes(&path).unwrap();
+        assert_ne!(first, second);
+        std::fs::write(&path, b"abcd").unwrap();
+        assert_eq!(first, module_bytes(&path).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
         let flips: [(&str, Flip); 15] = [
@@ -594,9 +639,11 @@ mod tests {
             ("driver version", |p| p.driver = Some(61665)),
             ("driver unknown", |p| p.driver = None),
             ("blackwell", |p| p.blackwell = true),
-            // The static samplers' places: a refused list, or no order kept.
-            ("samplers refused", |p| p.samplers = b"this run's places"),
-            ("samplers unordered", |p| p.samplers = b"unordered"),
+            // The static samplers' places: part of the list, or no order kept.
+            ("samplers in part", |p| {
+                p.samplers.extend(25u32.to_le_bytes())
+            }),
+            ("samplers unordered", |p| p.samplers = b"unordered".to_vec()),
             ("d3d12", |p| p.modules[0].push(b'!')),
             ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
             ("env value", |p| p.env[0].1 = b"2".to_vec()),
@@ -639,6 +686,31 @@ mod tests {
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
+    }
+
+    /// The stall, stack-dump and watchdog switches only change what a run
+    /// reports or whether the title's watchdog may end it, so turning one on
+    /// for a diagnostic run keeps the normal run's manifest, and the other
+    /// way round. A description input still changes the identity.
+    #[test]
+    fn diagnostic_switches_keep_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for (key, value) in [
+            ("LARP_STALL_S", "20"),
+            ("LARP_STALL_S", "0"),
+            ("LARP_STACKS", "10,60"),
+            ("LARP_STACKS_AT_KILL", "1"),
+            ("LARP_TITLE_WATCHDOG", "0"),
+        ] {
+            assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
+        }
+        assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a

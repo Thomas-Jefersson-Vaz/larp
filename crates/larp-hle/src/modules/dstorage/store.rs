@@ -38,6 +38,14 @@ use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 
+/// The CRC-32 of `bytes` (records, payloads and chunks of the store), by
+/// libdeflate's implementation: the one the streaming path decodes with.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = libdeflater::Crc::new();
+    crc.update(bytes);
+    crc.sum()
+}
+
 /// `LARP_DSTORAGE_CACHE_CHECK=1`, diagnostics builds: a hit is decoded
 /// as well and the two compared.
 pub(crate) fn check() -> bool {
@@ -176,6 +184,36 @@ fn parse_cap_bytes(raw: Option<&str>) -> u64 {
         .saturating_mul(1 << 30)
 }
 
+/// Disables further writes and drops any queued entries under `store.queue`'s
+/// lock so no racing producer can push an entry after the queue is cleared.
+fn stop_writing_with(store: &Store, writing: &AtomicBool) {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    writing.store(false, Release);
+    queue.clear();
+}
+
+/// Marks store startup as failed, disables writes, and drains any entries
+/// queued while `STATE == LOADING` so their decoded buffers are not leaked
+/// for the rest of the process lifetime.
+fn fail_open_with(store: &Store, state: &AtomicU8, writing: &AtomicBool) {
+    state.store(FAILED, Release);
+    stop_writing_with(store, writing);
+}
+
+/// Enqueues `entry` if writing is still enabled under `store.queue`'s lock.
+/// Returns `false` (dropping `entry` immediately) once `stop_writing_with`
+/// has disabled writes.
+fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    if !writing.load(Acquire) {
+        return false;
+    }
+    queue.push_back(entry);
+    drop(queue);
+    store.wake.notify_one();
+    true
+}
+
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
@@ -195,13 +233,18 @@ pub(crate) fn open(dir: PathBuf) {
                     write(store, files);
                 }
                 Err(error) => {
-                    STATE.store(FAILED, Release);
+                    fail_open_with(store, &STATE, &WRITING);
                     tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
                 }
             }
         });
     if started.is_err() {
-        STATE.store(FAILED, Release);
+        if let Some(store) = STORE.get() {
+            fail_open_with(store, &STATE, &WRITING);
+        } else {
+            STATE.store(FAILED, Release);
+            WRITING.store(false, Release);
+        }
     }
 }
 
@@ -315,7 +358,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
                 len: word(KEY + 12),
                 crc: word(KEY + 16),
             };
-            if zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]) != own
+            if crc32(&record[..INDEX_RECORD - 4]) != own
                 || loc.offset < HEADER
                 || loc.offset.saturating_add(loc.record_len()) > data_len
             {
@@ -385,7 +428,7 @@ fn append_entry(
         offset: files.data_end,
         path_len,
         len,
-        crc: zlib_rs::crc32::crc32(0, bytes),
+        crc: crc32(bytes),
     };
     if files.data_end.saturating_add(loc.record_len()) > store.cap {
         return Ok(WriteOutcome::OverCap);
@@ -407,7 +450,7 @@ fn append_entry(
     record[KEY + 8..KEY + 12].copy_from_slice(&loc.path_len.to_le_bytes());
     record[KEY + 12..KEY + 16].copy_from_slice(&loc.len.to_le_bytes());
     record[KEY + 16..KEY + 20].copy_from_slice(&loc.crc.to_le_bytes());
-    let own = zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]);
+    let own = crc32(&record[..INDEX_RECORD - 4]);
     record[INDEX_RECORD - 4..].copy_from_slice(&own.to_le_bytes());
 
     if merge {
@@ -472,9 +515,7 @@ fn write(store: &Store, mut files: Files) {
             }
             Err(error) => {
                 tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-                let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-                WRITING.store(false, Release);
-                queue.clear();
+                stop_writing_with(store, &WRITING);
                 return;
             }
         }
@@ -715,7 +756,7 @@ impl Wanted<'_> {
             && slice[4..8] == loc.path_len.to_le_bytes()
             && slice[8..RECORD_HEAD] == self.key.0
             && slice[RECORD_HEAD..start] == *self.file.path.as_bytes()
-            && zlib_rs::crc32::crc32(0, &slice[start..]) == loc.crc;
+            && crc32(&slice[start..]) == loc.crc;
         if ok {
             Ok(Stored { record, start, end: need })
         } else {
@@ -751,13 +792,7 @@ impl Wanted<'_> {
             path: self.file.path.clone(),
             bytes,
         };
-        let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if !WRITING.load(Acquire) {
-            return;
-        }
-        queue.push_back(entry);
-        drop(queue);
-        store.wake.notify_one();
+        let _ = enqueue_entry(store, &WRITING, entry);
     }
 
     /// The check's result: the stored bytes against a decode of the same
@@ -826,6 +861,20 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The persisted records carry the standard CRC-32, the algorithm the old
+    /// `zlib-rs` wrote: a store from before the switch validates after it. The
+    /// check value and a fixed record's CRC were computed by zlib, not by this
+    /// crate's helper.
+    #[test]
+    fn index_records_carry_the_standard_crc() {
+        // CRC-32/ISO-HDLC check value.
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        // A record's CRC'd bytes as the old store wrote them: 68 bytes of
+        // `i * 7 + 13`, whose zlib crc32 is 0xEFC743C1.
+        let record: Vec<u8> = (0..INDEX_RECORD - 4).map(|i| (i * 7 + 13) as u8).collect();
+        assert_eq!(crc32(&record), 0xEFC7_43C1);
+    }
 
     struct TempDir(PathBuf);
 
@@ -1011,7 +1060,7 @@ mod tests {
             offset: HEADER,
             path_len: file.path.len() as u32,
             len: payload.len() as u32,
-            crc: zlib_rs::crc32::crc32(0, &payload),
+            crc: crc32(&payload),
         };
         assert!(matches!(wanted.read(&store, dummy_loc), Err(Unread::NoReader)));
 
@@ -1111,7 +1160,7 @@ mod tests {
         for _ in 0..iters {
             let mut record = vec![0u8; need];
             read_all_at(&reader_file, &mut record, loc.offset).unwrap();
-            assert_eq!(zlib_rs::crc32::crc32(0, &record[start..]), loc.crc);
+            assert_eq!(crc32(&record[start..]), loc.crc);
             sink = sink.wrapping_add(u64::from(record[start]));
         }
         let old_read = t0.elapsed();
@@ -1141,7 +1190,7 @@ mod tests {
                     for _ in 0..per_thread {
                         let mut record = vec![0u8; need];
                         read_all_at(&f, &mut record, loc.offset).unwrap();
-                        assert_eq!(zlib_rs::crc32::crc32(0, &record[start..]), loc.crc);
+                        assert_eq!(crc32(&record[start..]), loc.crc);
                         local = local.wrapping_add(u64::from(record[start]));
                     }
                     std::hint::black_box(local);
@@ -1181,7 +1230,7 @@ mod tests {
                     offset: files_old.data_end,
                     path_len: file.path.len() as u32,
                     len: chunk.len() as u32,
-                    crc: zlib_rs::crc32::crc32(0, &chunk),
+                    crc: crc32(&chunk),
                 };
                 let mut head = Vec::with_capacity(RECORD_HEAD + file.path.len());
                 head.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
@@ -1194,7 +1243,7 @@ mod tests {
                 for w in [loc.path_len, loc.len, loc.crc] {
                     rec.extend_from_slice(&w.to_le_bytes());
                 }
-                rec.extend_from_slice(&zlib_rs::crc32::crc32(0, &rec).to_le_bytes());
+                rec.extend_from_slice(&crc32(&rec).to_le_bytes());
                 write_all_at(&files_old.data, &head, loc.offset).unwrap();
                 write_all_at(&files_old.data, &chunk, loc.offset + head.len() as u64).unwrap();
                 write_all_at(&files_old.index, &rec, files_old.index_end).unwrap();
@@ -1246,5 +1295,62 @@ mod tests {
         );
         run_write_bench("4K", 1000, 4 << 10);
         run_write_bench("64K", 500, 64 << 10);
+    }
+
+    #[test]
+    fn failed_open_drains_queued_entries_and_rejects_late_puts() {
+        let dir = TempDir::new("failed-open");
+        let store = Store::new(&dir.0, 64 << 20);
+        let state = AtomicU8::new(LOADING);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("G:\\data\\stream.rpf");
+
+        for i in 0..3u64 {
+            let entry = make_entry(&file, i * 0x1000, vec![0xAB; 4096]);
+            assert!(enqueue_entry(&store, &writing, entry));
+        }
+        assert_eq!(store.queue.lock().unwrap().len(), 3);
+
+        fail_open_with(&store, &state, &writing);
+        assert_eq!(state.load(Acquire), FAILED);
+        assert!(!writing.load(Acquire));
+        assert!(store.queue.lock().unwrap().is_empty());
+
+        // A worker that already passed `keep()` before open failed must not
+        // leave an orphaned entry behind in `store.queue`.
+        let late = make_entry(&file, 0x9000, vec![0xCD; 8192]);
+        assert!(!enqueue_entry(&store, &writing, late));
+        assert!(store.queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_enqueue_and_fail_open_never_leaves_orphaned_entries() {
+        let dir = TempDir::new("failed-open-race");
+        let store = Store::new(&dir.0, 64 << 20);
+        let state = AtomicU8::new(LOADING);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("G:\\data\\race.rpf");
+
+        std::thread::scope(|s| {
+            for t in 0..4u64 {
+                let store = &store;
+                let writing = &writing;
+                let file = &file;
+                s.spawn(move || {
+                    for i in 0..64u64 {
+                        let entry = make_entry(file, (t << 16) + i, vec![t as u8; 512]);
+                        let _ = enqueue_entry(store, writing, entry);
+                    }
+                });
+            }
+            s.spawn(|| {
+                std::thread::yield_now();
+                fail_open_with(&store, &state, &writing);
+            });
+        });
+
+        assert_eq!(state.load(Acquire), FAILED);
+        assert!(!writing.load(Acquire));
+        assert!(store.queue.lock().unwrap().is_empty());
     }
 }

@@ -123,7 +123,11 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     static FROM_ENV: OnceLock<Mode> = OnceLock::new();
     let mode = *FROM_ENV.get_or_init(|| {
         let mut mode = parse_mode(std::env::var_os("LARP_SKIP_BINK").as_deref());
-        if mode == Mode::Off && std::env::var("LARP_SKIP_INTRO").is_ok_and(|v| v.trim() == "1") {
+        // The startup video stands for the intro: the title's own is skipped.
+        if mode == Mode::Off
+            && (std::env::var("LARP_SKIP_INTRO").is_ok_and(|v| v.trim() == "1")
+                || crate::modules::gameinput::startup_video_on())
+        {
             mode = Mode::Intro;
         }
         if mode != Mode::Off {

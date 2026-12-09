@@ -403,6 +403,13 @@ unsafe fn rd<T: crate::memcheck::Plain>(at: u64, what: &'static str) -> Option<T
     value
 }
 
+/// Whether the title is in play (no front end, no pause, a local player), for
+/// the startup video's cut (`gameinput::startup_video`).
+pub(crate) fn in_play_at(base: usize) -> bool {
+    // SAFETY: `base` is the title image's, as `in_play` asks.
+    unsafe { in_play(base) }
+}
+
 /// The title is in play: no front end, pause or map, and a local player.
 ///
 /// # Safety

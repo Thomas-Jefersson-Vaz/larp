@@ -460,7 +460,8 @@ struct Scheduler {
 
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
+const PRIORITY_CLASSES: usize = 4;
+const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
@@ -490,9 +491,9 @@ struct Lanes {
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
-    clock: [u64; 3],
+    clock: [u64; PRIORITY_CLASSES],
     now: u64,
-    lane_now: [u64; 3],
+    lane_now: [u64; PRIORITY_CLASSES],
 }
 
 /// A queue's requests in the scheduler.
@@ -595,9 +596,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: staging_override().unwrap_or(STAGING),
                     starved: false,
                     blocked: None,
-                    clock: [0; 3],
+                    clock: [0; PRIORITY_CLASSES],
                     now: 0,
-                    lane_now: [0; 3],
+                    lane_now: [0; PRIORITY_CLASSES],
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -852,7 +853,7 @@ impl Lanes {
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
@@ -1159,6 +1160,19 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// A short actionable hint for common source-data failures.
+fn failure_hint(hr: HRESULT) -> Option<&'static str> {
+    match hr {
+        INVALID_DATA => Some(
+            "the compressed source was rejected as invalid; if this repeats for one title, verify its game files",
+        ),
+        END_OF_FILE => Some(
+            "the requested range extends past the source length; check the request offset and file size",
+        ),
+        _ => None,
+    }
+}
+
 /// Says why a request failed; its result.
 fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     tracing::warn!(
@@ -1170,6 +1184,7 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
         tag = request.tag,
         name = text(request.name),
         hr = format_args!("{:#010x}", hr as u32),
+        hint = ?failure_hint(hr),
         "dstorage: request failed: {why}"
     );
     hr
@@ -1328,42 +1343,26 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
-        static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
-            std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
+        static INFLATE: std::cell::RefCell<libdeflater::Decompressor> =
+            std::cell::RefCell::new(libdeflater::Decompressor::new());
     }
     INFLATE.with_borrow_mut(|state| {
-        state.reset(true);
-        // `Inflate::decompress` cannot distinguish a valid empty stream from
-        // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
-        // destination and verify `written <= out_len` afterward.
+        // `decompress_zlib` fills `out` and returns the bytes written; a
+        // stream that ends short of `out` passes (the title's chunks fill it
+        // exactly, and nothing says that is required). An output of no bytes
+        // gets a scratch destination, as the stream's own end is what says
+        // it was empty.
         let out_len = out.len();
         let mut scratch = [0u8; 1];
         let dest = if out_len == 0 { &mut scratch[..] } else { out };
-        let (mut in_pos, mut out_pos) = (0usize, 0usize);
-        let status = loop {
-            match state.decompress(
-                &source[in_pos..],
-                &mut dest[out_pos..],
-                zlib_rs::InflateFlush::NoFlush,
-            ) {
-                Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
-                Ok(zlib_rs::Status::Ok) => {
-                    let next_in = state.total_in() as usize;
-                    let next_out = state.total_out() as usize;
-                    if next_in == in_pos && next_out == out_pos {
-                        break Ok(zlib_rs::Status::BufError);
-                    }
-                    in_pos = next_in;
-                    out_pos = next_out;
-                }
-                other => break other,
+        match state.zlib_decompress(source, dest) {
+            Ok(written) if written <= out_len => Ok(written),
+            Ok(written) => {
+                tracing::debug!(written, out_len, "dstorage: zlib stream longer than its destination");
+                Err(INVALID_DATA)
             }
-        };
-        let written = state.total_out() as usize;
-        match status {
-            Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
-            other => {
-                tracing::debug!(?other, "dstorage: zlib stream");
+            Err(error) => {
+                tracing::debug!(?error, "dstorage: zlib stream");
                 Err(INVALID_DATA)
             }
         }
@@ -1518,6 +1517,74 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    /// The zlib streams the title streams: decoded whole into the exact
+    /// destination, a destination short of the stream refused rather than
+    /// partly filled, a roomy one taking the stream's own length, and
+    /// bytes that are no stream refused.
+    #[test]
+    fn inflate_decodes_zlib_whole_and_refuses_a_short_destination() {
+        let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+        let data: Vec<u8> = (0..64 * 1024u32).map(|i| (i.wrapping_mul(31) % 251) as u8).collect();
+        let mut z = vec![0u8; compressor.zlib_compress_bound(data.len())];
+        let n = compressor.zlib_compress(&data, &mut z).expect("compress");
+        let z = &z[..n];
+        let mut out = vec![0u8; data.len()];
+        assert_eq!(inflate_into(z, &mut out).expect("inflate"), data.len());
+        assert_eq!(out, data);
+        let mut short = vec![0u8; data.len() - 1];
+        assert!(inflate_into(z, &mut short).is_err(), "a short destination is refused");
+        let mut roomy = vec![0u8; data.len() + 4096];
+        assert_eq!(inflate_into(z, &mut roomy).expect("inflate"), data.len());
+        assert_eq!(&roomy[..data.len()], &data[..]);
+        assert!(inflate_into(&[0u8; 8], &mut out).is_err(), "bytes that are no stream are refused");
+    }
+
+    /// A stream compressed by zlib itself, not by this crate's compressor:
+    /// the title's chunks are not our sibling encoder's output.
+    #[test]
+    fn inflate_accepts_a_stream_from_another_encoder() {
+        const STREAM: &[u8] = &[
+            0x78, 0x9c, 0x63, 0x90, 0xb7, 0x8b, 0xad, 0x99, 0xbd, 0xeb, 0xe6, 0x0f, 0x19, 0xeb,
+            0xa8, 0xca, 0x19, 0xdb, 0xaf, 0x7d, 0x95, 0xb4, 0x08, 0x2f, 0x9b, 0xba, 0xe5, 0xf2,
+            0x27, 0x31, 0xd3, 0x90, 0xe2, 0x49, 0x1b, 0x2f, 0xbc, 0x17, 0x36, 0x0a, 0x2c, 0xe8,
+            0x5f, 0x77, 0xf6, 0x8d, 0x80, 0xbe, 0x5f, 0x6e, 0xcf, 0xea, 0x53, 0x2f, 0x79, 0x75,
+            0xbc, 0xb3, 0x3a, 0x57, 0x1c, 0x7f, 0xc6, 0xa5, 0xe9, 0x91, 0xde, 0xb6, 0xf4, 0xc8,
+            0x63, 0x76, 0x35, 0xd7, 0x94, 0xe6, 0x45, 0x07, 0x1f, 0xb0, 0x28, 0x3b, 0x25, 0x36,
+            0xcc, 0xdf, 0x77, 0x97, 0x51, 0xc1, 0x3e, 0xae, 0x76, 0xce, 0xee, 0x5b, 0x3f, 0x65,
+            0x6d, 0xa2, 0xab, 0x66, 0xee, 0xb8, 0xfe, 0x4d, 0xca, 0x32, 0xa2, 0x7c, 0xda, 0xd6,
+            0x2b, 0x9f, 0xc5, 0xcd, 0x42, 0x4b, 0x26, 0x6f, 0xba, 0xf8, 0x41, 0xc4, 0x38, 0xa8,
+            0x70, 0xc2, 0xfa, 0x73, 0x6f, 0x05, 0x0d, 0xfc, 0xf3, 0x7a, 0xd7, 0x9c, 0x7e, 0xc5,
+            0xa7, 0xeb, 0x93, 0xdd, 0xb5, 0xf2, 0xc4, 0x73, 0x6e, 0x2d, 0xcf, 0x8c, 0xf6, 0x65,
+            0x47, 0x9f, 0x70, 0xa8, 0xbb, 0xa5, 0xb6, 0x2c, 0x3e, 0xf4, 0x90, 0x55, 0xc5, 0x39,
+            0xa9, 0x71, 0xc1, 0xfe, 0x7b, 0x4c, 0x8a, 0x0e, 0xf1, 0x75, 0x73, 0xf7, 0xdc, 0xfe,
+            0x25, 0x67, 0x1b, 0x53, 0x3d, 0x6b, 0xe7, 0x8d, 0xef, 0xd2, 0x56, 0x91, 0x15, 0xd3,
+            0xb7, 0x5d, 0xfd, 0x22, 0x61, 0x1e, 0x56, 0x3a, 0x65, 0xf3, 0xa5, 0x8f, 0xa2, 0x26,
+            0xc1, 0x45, 0x13, 0x37, 0x9c, 0x7f, 0x27, 0x64, 0x18, 0x90, 0xdf, 0xb7, 0xf6, 0xcc,
+            0x6b, 0x7e, 0x3d, 0xdf, 0x9c, 0xee, 0x55, 0x27, 0x5f, 0xf0, 0x68, 0x7b, 0x65, 0x76,
+            0x2c, 0x3f, 0xf6, 0x94, 0x53, 0xc3, 0x3d, 0xad, 0x75, 0xc9, 0xe1, 0x47, 0x6c, 0xaa,
+            0x2e, 0xc9, 0x4d, 0x0b, 0x0f, 0xdc, 0x67, 0x56, 0x72, 0x4c, 0xa8, 0x9f, 0xb7, 0xf7,
+            0x0e, 0xc3, 0xa8, 0xd7, 0x47, 0xbd, 0x3e, 0xea, 0xf5, 0x51, 0xaf, 0x8f, 0x7a, 0x7d,
+            0xd4, 0xeb, 0xa3, 0x5e, 0x1f, 0xf5, 0xfa, 0xa8, 0xd7, 0x47, 0xbd, 0x3e, 0xea, 0xf5,
+            0x51, 0xaf, 0x8f, 0x7a, 0x7d, 0xd4, 0xeb, 0x23, 0xc5, 0xeb, 0x00, 0xbb, 0x77, 0xcf,
+            0xdd,
+        ];
+        let mut out = vec![0u8; 4096];
+        assert_eq!(inflate_into(STREAM, &mut out).expect("inflate"), 4096);
+        let want: Vec<u8> = (0..4096).map(|i| (i * 31 % 251) as u8).collect();
+        assert_eq!(out, want);
+    }
+
+    #[test]
+    fn invalid_source_errors_include_a_repair_hint() {
+        assert!(failure_hint(INVALID_DATA).is_some_and(|hint| {
+            hint.contains("compressed source") && hint.contains("verify its game files")
+        }));
+        assert!(failure_hint(END_OF_FILE).is_some_and(|hint| {
+            hint.contains("requested range") && hint.contains("file size")
+        }));
+        assert_eq!(failure_hint(E_INVALIDARG), None);
+    }
 
     /// The queue's table has spare slots past the 2020 ones, each its own
     /// logging stub, so a newer method never jumps past the table.
@@ -1733,9 +1800,9 @@ mod queue_tests {
             staging,
             starved: false,
             blocked: None,
-            clock: [0; 3],
+            clock: [0; PRIORITY_CLASSES],
             now: 0,
-            lane_now: [0; 3],
+            lane_now: [0; PRIORITY_CLASSES],
         }
     }
 
@@ -1856,6 +1923,36 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(test_req(source_size, 0), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn queue_priority_preserves_all_four_console_classes() {
+        let classes = [-1, 0, 1, 2].map(|priority| Lane::new(priority, 8).class);
+        assert_eq!(classes, [0, 1, 2, 3]);
+        assert_eq!(Lane::new(i8::MIN, 8).class, 0);
+        assert_eq!(Lane::new(i8::MAX, 8).class, 3);
+    }
+
+    #[test]
+    fn realtime_lane_has_its_own_virtual_clock_after_high_starts() {
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 8));
+        lanes.lanes.insert(2, Lane::new(1, 8));
+        lanes.lanes.insert(3, Lane::new(2, 8));
+        push_read(&mut lanes, 1, 1 << 20);
+        push_read(&mut lanes, 2, 1 << 20);
+        push_read(&mut lanes, 3, 1 << 20);
+
+        // The first high-priority request ties at virtual time zero and starts
+        // before real-time. Once high advances its class clock, real-time must
+        // win before another high lane; the old three-class clamp merged them.
+        let high = lanes.start().expect("high-priority request starts");
+        assert_eq!(high.lane, 1);
+        lanes.finish(&high, Ok(()));
+
+        let realtime = lanes.start().expect("real-time request starts next");
+        assert_eq!(realtime.lane, 3);
+        lanes.finish(&realtime, Ok(()));
     }
 
     #[test]

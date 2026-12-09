@@ -157,6 +157,21 @@ pub struct EscCancel {
     pub action: u32,
 }
 
+/// Esc "backs" that count only in some of the contexts that own them: the
+/// action is in an in-play context too, where Esc must stay the pause.
+/// - `0x514cdf47` closes the post-it (`0xc30bb90f`, opened with `E`); the
+///   title binds it to the pad's B only and `OnFoot` owns it as well.
+const ESC_BACK_ONLY_IN: [(u32, &[u32]); 1] = [(0x514c_df47, &[0xc30b_b90f])];
+
+/// Whether `action`, an Esc "back" of the table, counts in `ctx`
+/// ([`ESC_BACK_ONLY_IN`]; every other one counts everywhere).
+fn esc_back_counts_in(ctx: u32, action: u32) -> bool {
+    ESC_BACK_ONLY_IN
+        .iter()
+        .find(|(a, _)| *a == action)
+        .is_none_or(|(_, only)| only.contains(&ctx))
+}
+
 /// Where Esc goes. `active`: the contexts on now (in the order the reason is
 /// looked for); `is_esc_cancel(action)`: the table binds Esc to the action
 /// and it is not the pause. `None`: Esc is the pause.
@@ -166,7 +181,7 @@ pub fn esc_route(active: &[u32], is_esc_cancel: impl Fn(u32) -> bool) -> Option<
         c.actions
             .iter()
             .copied()
-            .find(|&a| is_esc_cancel(a))
+            .find(|&a| is_esc_cancel(a) && esc_back_counts_in(ctx, a))
             .map(|action| EscCancel {
                 context: ctx,
                 action,
@@ -278,7 +293,7 @@ pub(crate) mod tests {
 
     /// The actions the default key table binds to Esc, the two pauses left
     /// out (what the key table gives the rule; its own tests check this list).
-    pub(crate) const ESC_CANCEL_ACTIONS: [u32; 12] = [
+    pub(crate) const ESC_CANCEL_ACTIONS: [u32; 13] = [
         joaat("INPUT_MINIGAME_QUIT"),
         joaat("INPUT_QUIT"),
         joaat("INPUT_FRONTEND_CANCEL"),
@@ -291,6 +306,8 @@ pub(crate) mod tests {
         joaat("INPUT_FRONTEND_KEYMAPPING_CANCEL"),
         joaat("INPUT_REPLAY_TOGGLE_TIMELINE"),
         0xed3b_b0ff,
+        // Closes the post-it (a back only there: `ESC_BACK_ONLY_IN`).
+        0x514c_df47,
     ];
 
     fn esc_actions() -> Vec<u32> {
@@ -334,6 +351,24 @@ pub(crate) mod tests {
         assert_eq!(joaat("GameMenu"), 0x0f1b_373c);
         assert_eq!(joaat("gamemenu"), joaat("GameMenu"));
         assert_eq!(joaat("INPUT_PREV_CAMERA"), 0x098c_0832);
+    }
+
+    /// The post-it's close is Esc's back on the post-it, and on foot alone
+    /// (which owns the same action) Esc stays the pause.
+    #[test]
+    fn esc_closes_the_post_it_and_pauses_on_foot() {
+        const POST_IT: u32 = 0xc30b_b90f;
+        const CLOSE: u32 = 0x514c_df47;
+        assert!(context(POST_IT).expect("post-it").actions.contains(&CLOSE));
+        assert!(context(ON_FOOT).expect("OnFoot").actions.contains(&CLOSE));
+        assert_eq!(route(&[ON_FOOT]), None);
+        assert_eq!(
+            route(&[ON_FOOT, POST_IT]),
+            Some(EscCancel {
+                context: POST_IT,
+                action: CLOSE
+            })
+        );
     }
 
     #[test]

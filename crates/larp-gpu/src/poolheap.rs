@@ -11,7 +11,8 @@
 //! resources used in one run, 1,645 for all 644.
 //!
 //! Here the pool's resources are placed in one heap, and two of them
-//! overlap in it only if the title has them share a physical page. That
+//! overlap in it only if the title has them share physical pages, all of
+//! the smaller one's by default ([`share_min`]). That
 //! restriction is what makes the title's own records enough: the title
 //! takes a resource into use by a barrier from the undefined layout, with
 //! the discard flag or a clear behind it for a texture, and at that barrier
@@ -35,8 +36,8 @@
 //! for in it ([`texture`], [`buffer`]): each member's size and alignment
 //! from the device, the physical pages under it from `larp_hle`
 //! (`crate::regions::pool_pages`), the members packed largest first at the
-//! lowest offset where everything they would overlap shares a page with
-//! them, and a heap of what that comes to. A host whose heaps hold one kind
+//! lowest offset where everything they would overlap shares the pages
+//! [`share_min`] asks with them, and a heap of what that comes to. A host whose heaps hold one kind
 //! of resource gets a heap for targets, one for other textures and one for
 //! buffers. A member made after the layout, or whose description is not
 //! the one laid out, gets memory of its own as before (counted).
@@ -344,38 +345,127 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         };
         ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
     }
-    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
+    // The pages each member has, and those each pair shares.
+    let mut own_pages = vec![0u32; ones.len()];
+    let mut common: HashMap<(usize, usize), u32> = HashMap::new();
     for there in by_page.values() {
         for &i in there {
+            own_pages[i] += 1;
             for &j in there {
-                shares[i][j] = i != j;
+                if i < j {
+                    *common.entry((i, j)).or_default() += 1;
+                }
             }
         }
+    }
+    // Two members may overlap here where the title has them share pages
+    // that come to at least `share_min()` of the smaller one's: a member
+    // the title shares only a part of (some pages, under a resource that
+    // lives from one frame into the next) keeps the rest to itself, as on
+    // the console, where an overlap here would be the whole of it.
+    let min = share_min();
+    // `LARP_ALIAS_WHOLE`: a pair with a member of a format named there overlaps here only where
+    // the title shares all of the smaller one's pages, whatever `min` is.
+    let whole_ones: Vec<bool> = ones.iter().map(|o| whole_format(o.desc.Format.0)).collect();
+    // `LARP_ALIAS_OWN`: a member of a format named there overlaps no other (more than all of
+    // the smaller one's pages is never shared).
+    let own_ones: Vec<bool> = ones.iter().map(|o| own_format(o.desc.Format.0)).collect();
+    let need = |i: usize, j: usize| {
+        if own_ones[i] || own_ones[j] {
+            2.0
+        } else if whole_ones[i] || whole_ones[j] {
+            1.0
+        } else {
+            min
+        }
+    };
+    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
+    let mut partial = Vec::new();
+    for (&(i, j), &n) in &common {
+        let part = f64::from(n) / f64::from(own_pages[i].min(own_pages[j]).max(1));
+        if part >= need(i, j) {
+            shares[i][j] = true;
+            shares[j][i] = true;
+        }
+        if part < 1.0 {
+            partial.push((part, i, j, n));
+        }
+    }
+    if tracing::enabled!(tracing::Level::DEBUG) && !partial.is_empty() {
+        partial.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let said = |i: usize| {
+            let d = &ones[i].desc;
+            format!("{:#x} {}x{} f{} mips {} ({} pages, {} KB)", ones[i].address, d.Width, d.Height, d.Format.0, d.MipLevels, own_pages[i], ones[i].size >> 10)
+        };
+        let mut by_tenth = [0u32; 10];
+        for &(part, ..) in &partial {
+            by_tenth[((part * 10.0) as usize).min(9)] += 1;
+        }
+        tracing::debug!("alias pool: pairs shared in part by tenths of the smaller one's pages (0-10%, ..., 90-100%): {by_tenth:?}");
+        for &(part, i, j, n) in partial.iter().filter(|p| ones[p.1].desc.MipLevels > 1 || ones[p.2].desc.MipLevels > 1).take(200) {
+            tracing::debug!(
+                "alias pool: a pair the title shares in part: {} pages of the smaller one's, {:.0}% ({}): {} and {}",
+                n,
+                part * 100.0,
+                if part >= need(i, j) { "overlapping here" } else { "apart here" },
+                said(i),
+                said(j)
+            );
+        }
+        tracing::debug!(
+            "alias pool: {} pairs the title shares in part, {} of all pairs sharing; LARP_ALIAS_SHARE_MIN {}",
+            partial.len(),
+            common.len(),
+            min
+        );
     }
     // Largest first, each at the lowest offset (0, or the end of one
     // placed) where everything placed that it would overlap shares a page
     // with it.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
+    let pack = |shares: &[Vec<bool>]| {
+        let mut order: Vec<usize> = (0..ones.len()).collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
+        let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+        let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
+        let mut offsets = vec![0u64; ones.len()];
+        for &i in &order {
+            let one = &ones[i];
+            let there = &mut placed[one.heap];
+            let at = ends[one.heap]
+                .iter()
+                .map(|&end| end.next_multiple_of(one.alignment))
+                .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
+                .unwrap_or(0);
+            offsets[i] = at;
+            there.push((at, at + one.size, i));
+            let end = at + one.size;
+            let ends = &mut ends[one.heap];
+            if let Err(spot) = ends.binary_search(&end) {
+                ends.insert(spot, end);
+            }
         }
+        (offsets, placed)
+    };
+    let (offsets, placed) = pack(&shares);
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        // What other limits would hold (the heaps' tops), for picking one.
+        let tops = |placed: &[Vec<(u64, u64, usize)>]| -> u64 { placed.iter().map(|t| t.iter().map(|p| p.1).max().unwrap_or(0)).sum() };
+        let mut said = Vec::new();
+        for limit in [0.0, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
+            let mut s = vec![vec![false; ones.len()]; ones.len()];
+            for (&(i, j), &n) in &common {
+                if f64::from(n) / f64::from(own_pages[i].min(own_pages[j]).max(1)) >= limit {
+                    s[i][j] = true;
+                    s[j][i] = true;
+                }
+            }
+            said.push(format!("{limit}: {} MB", tops(&pack(&s).1) >> 20));
+        }
+        if whole_ones.iter().any(|&w| w) {
+            said.push(format!("this layout's (LARP_ALIAS_WHOLE, {} members): {} MB", whole_ones.iter().filter(|&&w| w).count(), tops(&placed) >> 20));
+        }
+        tracing::debug!("alias pool: the heaps by LARP_ALIAS_SHARE_MIN: {}", said.join(", "));
     }
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
@@ -408,8 +498,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         // The pool's members are the title's render targets and depth
         // buffers; with a host copy each they are committed and tagged by
         // `crate::resource` (`residency::for_texture_flags`), placed here
-        // they take their heap's priority, which is the system's default
-        // unless asked for (`residency::alias_pool`).
+        // they take their heap's priority, which is theirs (high) unless
+        // turned off (`residency::alias_pool`, LARP_RESIDENCY_ALIAS_POOL=0).
         if crate::residency::alias_pool() {
             crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
         }
@@ -439,6 +529,82 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
         .collect();
     Ok(Layout { range, placement, heaps, places })
+}
+
+/// The part of the smaller one's pages two members of the pool must share on
+/// the title's side to overlap on the host (`LARP_ALIAS_SHARE_MIN`, 0 to 1).
+/// See [`lay_out`].
+///
+/// By default 1 (all of them) on a card with 10 GiB of its own or more, 0 (any page
+/// shared, as before 1.5.2) under that ([`share_min_for_card`]). With any page shared, the colour
+/// copy of the scene the water reads in the next frame (2560x1440
+/// R11G11B10, six mips) overlapped, as one range of the heap, the whole of
+/// members the title has it share 13 to 99% of its pages with, and the
+/// water's edge took texels of them (coloured dots along every waterline,
+/// RX 7800 XT, `cap-water*`, gone with 1 and with `LARP_ALIAS_SHARE=0`).
+/// The heap at 1440p native, the same place: 1129 MB at 0, 1219 at 0.5,
+/// 1760 at 0.9, 2045 at 1; 3391 with memory of its own each.
+/// Whether `format` is one of the formats `LARP_ALIAS_WHOLE` names (none by default): its members overlap
+/// another only where the title shares all of the smaller one's pages.
+fn whole_format(format: i32) -> bool {
+    static NAMED: std::sync::OnceLock<Vec<i32>> = std::sync::OnceLock::new();
+    NAMED.get_or_init(|| formats_named(std::env::var("LARP_ALIAS_WHOLE").ok().as_deref(), &[])).contains(&format)
+}
+
+/// Whether `format` is one of the formats whose members have memory of their own
+/// (`LARP_ALIAS_OWN`, else R11G11B10, 26, on every card).
+///
+/// That is the colour copy of the scene the water reads in the next frame. Shared with
+/// another member it took that one's texels at its edge: dots along waterlines. Sharing only
+/// where the title shares all of the smaller one's pages (`LARP_ALIAS_SHARE_MIN=1`, then
+/// `LARP_ALIAS_WHOLE=26`) kept it clean on the RX 7800 XT, not on an RX 9070 XT 16 GB (fewer
+/// dots, still there), whose dots went only with no sharing at all (`LARP_ALIAS_SHARE=0`):
+/// even a whole overlap the title asks for is not safe there, the texel layout of the PC's not
+/// being the console's. Its own memory costs the copy's size (~20 MB at 1440p).
+fn own_format(format: i32) -> bool {
+    static NAMED: std::sync::OnceLock<Vec<i32>> = std::sync::OnceLock::new();
+    NAMED.get_or_init(|| formats_named(std::env::var("LARP_ALIAS_OWN").ok().as_deref(), &[26])).contains(&format)
+}
+
+/// DXGI format numbers by commas or spaces (empty, or no number: none); `default` when the
+/// variable is not set.
+fn formats_named(var: Option<&str>, default: &[i32]) -> Vec<i32> {
+    match var {
+        None => default.to_vec(),
+        Some(v) => v.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|w| w.trim().parse::<i32>().ok()).collect(),
+    }
+}
+
+#[test]
+fn the_water_copy_has_its_own_memory_by_default_and_the_variables_win() {
+    assert_eq!(formats_named(None, &[26]), vec![26]);
+    assert_eq!(formats_named(None, &[]), Vec::<i32>::new());
+    assert_eq!(formats_named(Some(""), &[26]), Vec::<i32>::new());
+    assert_eq!(formats_named(Some("26, 10 24"), &[26]), vec![26, 10, 24]);
+    assert_eq!(formats_named(Some("none"), &[26]), Vec::<i32>::new());
+}
+
+fn share_min() -> f64 {
+    static MIN: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("LARP_ALIAS_SHARE_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map_or_else(
+                || share_min_for_card(crate::host::host().map_or(0, |h| h.adapter_memory())),
+                |v| v.clamp(0.0, 1.0),
+            )
+    })
+}
+
+/// [`share_min`]'s default for a card of `physical` bytes of its own: 1 at 10 GiB or more,
+/// 0 under (and with no figure). All pages shared costs about 0.9 GB of card memory (1129 to
+/// 2045 MB at 1440p), and on 8 GB cards the device-removed reports (#3, #36, #39, RX 6600)
+/// had the card's memory past its budget: there the dots at waterlines are kept as in 1.5.1
+/// rather than that memory (the user's choice, 8 December).
+fn share_min_for_card(physical: u64) -> f64 {
+    if physical >= 10 << 30 { 1.0 } else { 0.0 }
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
@@ -495,4 +661,17 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod share_min_tests {
+    use super::share_min_for_card;
+
+    #[test]
+    fn all_pages_on_cards_of_ten_gib_or_more_any_page_under() {
+        assert_eq!(share_min_for_card(16 << 30), 1.0);
+        assert_eq!(share_min_for_card(10 << 30), 1.0);
+        assert_eq!(share_min_for_card((8 << 30) - (46 << 20)), 0.0);
+        assert_eq!(share_min_for_card(0), 0.0);
+    }
 }
