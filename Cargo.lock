@@ -249,11 +249,11 @@ dependencies = [
  "larp-core",
  "larp-formats",
  "larp-loader",
+ "libdeflater",
  "memchr",
  "thiserror",
  "tracing",
  "windows-sys",
- "zlib-rs",
 ]
 
 [[package]]
@@ -268,10 +268,10 @@ dependencies = [
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
+ "libdeflater",
  "tracing",
  "windows",
  "windows-sys",
- "zlib-rs",
 ]
 
 [[package]]
@@ -286,11 +286,11 @@ dependencies = [
  "larp-loader",
  "larp-pe",
  "larp-tracy",
+ "libdeflater",
  "opus-pure",
  "tracing",
  "windows",
  "windows-sys",
- "zlib-rs",
 ]
 
 [[package]]
@@ -333,10 +333,10 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "larp-tracy",
+ "libdeflater",
  "thiserror",
  "windows",
  "windows-sys",
- "zlib-rs",
 ]
 
 [[package]]
@@ -359,6 +359,24 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libdeflate-sys"
+version = "1.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa4661836b2a47449413dab14ff61360085122df4a36739c8f8c9353979a9319"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "libdeflater"
+version = "1.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5569b4883e036b99f3cf2b58049976f442b5b9e9b028281676fe5407c3bee8c8"
+dependencies = [
+ "libdeflate-sys",
+]
 
 [[package]]
 name = "libmimalloc-sys"
@@ -890,9 +908,3 @@ name = "windows_x86_64_msvc"
 version = "0.53.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
-
-[[package]]
-name = "zlib-rs"
-version = "0.6.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"

@@ -57,6 +57,34 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+/// The title's graphics heap fed straight into card memory the CPU maps
+/// (`LARP_FED_MAPPED`, on unless `0` / `off`): where the host has
+/// CPU-visible card heaps (`GPUUploadHeapSupported`, a large BAR), the fed
+/// heap's card buffer lies in one, and an announcement's bytes go from
+/// title memory into it at once (`crate::heapfeed`), with no copy on the
+/// copy queue and no host queue waiting for one. Elsewhere the copies stay.
+/// Measured on an RX 7800 XT, the first two minutes in the world, three
+/// runs without and two with, same scene: median the same (29.7-29.95 ms
+/// against 29.55-29.77), P95 37.3-39.2 against 36.6 ms, P99 45.7-53.6
+/// against 43.3-44.4 ms, frames over 50 ms 15-23 against 14; preparing
+/// 2.4 against 1.4 ms a frame; working set 0.4 GB less, card memory
+/// 70 MB more; captures the same.
+#[inline]
+pub(crate) fn fed_mapped() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flag_on(std::env::var_os("LARP_FED_MAPPED").as_deref());
+        tracing::info!(on, "perf: the fed graphics heap in card memory the CPU maps (LARP_FED_MAPPED)");
+        on
+    })
+}
+
+/// Whether to install the title's native fence wait detour on supported builds.
+pub fn opt_fence_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_FENCE_WAIT", "title fence wait")
+}
+
 #[inline]
 pub(crate) fn opt_skip_untouched_lists() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

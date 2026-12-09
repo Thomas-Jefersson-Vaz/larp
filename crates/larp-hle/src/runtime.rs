@@ -191,32 +191,42 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Gives the process the console's millisecond timers. Titles pace
-/// themselves with short waits (the title's audio mixer sleeps
-/// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
-/// a desktop process waits in 15.6 ms ticks unless it asks for finer ones,
-/// and Windows 11 drops that request while the window is hidden unless the
-/// process opts out. Process-wide, for the whole run.
+/// Gives the process the console's millisecond timers, and keeps its CPU speed while the
+/// window is in the background. Titles pace themselves with short waits (the title's audio
+/// mixer sleeps about 4 ms per 5.3 ms block) and cannot tune the timer on the console; a
+/// desktop process waits in 15.6 ms ticks unless it asks for finer ones, and Windows 11 drops
+/// that request while the window is hidden unless the process opts out. Windows 11 also runs a
+/// background process at efficiency speed (EcoQoS): pipelines built while the player is
+/// Alt-Tabbed during the first load are built slowly. Process-wide, for the whole run;
+/// LARP_ECOQOS=1 leaves Windows its speed choice. Each opt-out is its own call, so Windows 10,
+/// which knows only the speed one, still takes it.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
     };
-    let keep = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-        StateMask: 0,
-    };
-    // SAFETY: plain process settings; `keep` outlives the call.
+    let eco = std::env::var("LARP_ECOQOS").is_ok_and(|v| v.trim() == "1");
+    let speed = (!eco).then_some(PROCESS_POWER_THROTTLING_EXECUTION_SPEED);
+    for mask in [Some(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION), speed].into_iter().flatten() {
+        let keep = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: mask,
+            StateMask: 0,
+        };
+        // SAFETY: plain process settings; `keep` outlives the call.
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const keep).cast(),
+                size_of_val(&keep) as u32,
+            );
+        }
+    }
+    // SAFETY: a process-wide timer request.
     unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
-        );
         timeBeginPeriod(1);
     }
 }
