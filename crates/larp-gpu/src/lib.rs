@@ -32,6 +32,7 @@ pub mod cardmem;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
+mod copyheaps;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -61,6 +62,7 @@ mod fsrfg;
 mod mvfg;
 pub mod capture;
 pub mod console;
+pub mod antilag;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
