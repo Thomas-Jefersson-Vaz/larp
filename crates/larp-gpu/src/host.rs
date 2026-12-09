@@ -14681,6 +14681,8 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// The colour space the swap chain shows (`crate::hdr`): SDR unless HDR10/scRGB is active.
+    color_space: DXGI_COLOR_SPACE_TYPE,
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -17321,7 +17323,7 @@ impl Host {
                         u64::from(width) << 32 | u64::from(height),
                         Ordering::Relaxed,
                     );
-                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                    p.color_space = crate::hdr::new_swap_chain();
                     tracing::info!(
                         width,
                         height,
@@ -17337,6 +17339,8 @@ impl Host {
                 }
             }
         }
+        // HDR output (`crate::hdr`): match swap chain colour space to the scene plane shown.
+        crate::hdr::show_color_space(&p.swap_chain, &mut p.color_space, format);
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
@@ -17590,7 +17594,6 @@ impl Host {
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
             };
-            crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -17646,6 +17649,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                color_space: crate::hdr::new_swap_chain(),
             })
         }
     }

@@ -1301,6 +1301,7 @@ extern "system" fn present(
         &[]
     };
     let base = base_plane(all);
+    crate::hdr::set_plane_color_space(all.get(base).map(|p| p.colour_space));
     if base != 0 {
         static ONCE: AtomicBool = AtomicBool::new(false);
         if !ONCE.swap(true, Ordering::Relaxed) {

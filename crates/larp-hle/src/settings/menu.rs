@@ -136,9 +136,15 @@ fn control_rows() -> Vec<ControlRow> {
     rows
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
+enum RebindTarget {
+    LegacyControl(usize),
+    Keymap { id: String, label: String, slot: usize },
+}
+
+#[derive(Clone, Debug)]
 struct Rebind {
-    control_idx: usize,
+    target: RebindTarget,
     /// Wait for the Enter/A press that started rebinding to be released first.
     wait_release: bool,
 }
@@ -224,6 +230,24 @@ pub(super) fn series_s(s: &State) -> bool {
 /// Whether the command line fixed the console.
 pub(super) fn console_fixed() -> bool {
     super::CONSOLE_FROM_COMMAND_LINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Starts live key/mouse capture for keymap binding `id` (`slot` 0 or 1) from the new UI.
+pub(super) fn start_keymap_rebind(s: &mut State, id: String, label: String, slot: usize) {
+    mouse::set_capturing_rebind(true);
+    s.menu.rebind = Some(Rebind {
+        target: RebindTarget::Keymap { id, label: label.clone(), slot: slot.min(1) },
+        wait_release: true,
+    });
+    s.menu.note = Some(larp_core::i18n::format("look.keybinds.note.press_key", &[&label]));
+}
+
+/// Returns `(action_id, slot)` while a keymap binding is actively capturing input.
+pub(super) fn rebinding_keymap(s: &State) -> Option<(&str, usize)> {
+    match s.menu.rebind.as_ref().map(|r| &r.target) {
+        Some(RebindTarget::Keymap { id, slot, .. }) => Some((id.as_str(), *slot)),
+        _ => None,
+    }
 }
 
 /// The see-through choices of the new look's background, in percent.
@@ -373,6 +397,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     };
     let now = Instant::now();
     s.menu.last_pad_buttons = pad_buttons;
+    let prev_vks = s.menu.last_vks.clone();
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
     // The settings import's file dialog ran on a thread of its own: take its
@@ -399,20 +424,21 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         s.menu.held = held;
         return true;
     }
-    // While listening for a keybind press, capture the next keyboard key.
+    // While listening for a keybind press, capture the next keyboard key or mouse button.
     if s.menu.open
-        && let Some(mut rb) = s.menu.rebind
+        && let Some(rb) = s.menu.rebind.clone()
     {
         if rb.wait_release {
             let _ = mouse::take_rebind_mouse_vk();
             if (held & CONFIRM) == 0 && raw_vks.is_empty() {
-                rb.wait_release = false;
-                s.menu.rebind = Some(rb);
+                if let Some(cur) = s.menu.rebind.as_mut() {
+                    cur.wait_release = false;
+                }
             }
             s.menu.held = held;
             return true;
         }
-        // Prefer a side/middle mouse button click or non-modifier keyboard key
+        // Prefer a mouse click/wheel or non-modifier keyboard key
         // if multiple keys are held at once, while still allowing standalone
         // Shift / Ctrl / Alt bindings.
         let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
@@ -429,42 +455,86 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             mouse::set_capturing_rebind(false);
             s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
             s.menu.held = held;
-            let meta = mouse::CONTROLS[rb.control_idx];
-            if vk == 0x1B {
-                s.menu.note = Some("Rebind cancelled.".to_owned());
-            } else if vk == 0x2E {
-                match mouse::clear_control(meta.key) {
-                    Ok(path) => {
-                        s.menu.note = Some(format!(
-                            "Cleared {} (saved to {}).",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
-                    }
-                    Err(e) => {
-                        s.menu.note = Some(format!("Cleared {} (save failed: {e}).", meta.label));
+            match rb.target {
+                RebindTarget::LegacyControl(control_idx) => {
+                    let meta = mouse::CONTROLS[control_idx];
+                    if vk == 0x1B {
+                        s.menu.note = Some("Rebind cancelled.".to_owned());
+                    } else if vk == 0x2E {
+                        match mouse::clear_control(meta.key) {
+                            Ok(path) => {
+                                s.menu.note = Some(format!(
+                                    "Cleared {} (saved to {}).",
+                                    meta.label,
+                                    path.file_name().unwrap_or_default().to_string_lossy()
+                                ));
+                            }
+                            Err(e) => {
+                                s.menu.note = Some(format!("Cleared {} (save failed: {e}).", meta.label));
+                            }
+                        }
+                    } else {
+                        match mouse::rebind_control(meta.key, vk) {
+                            Ok((name, path)) => {
+                                println!(
+                                    "controls       rebound {} -> {} (written to {})",
+                                    meta.key,
+                                    name,
+                                    path.display()
+                                );
+                                s.menu.note = Some(format!(
+                                    "Bound {} -> {name} (saved to {}).",
+                                    meta.label,
+                                    path.file_name().unwrap_or_default().to_string_lossy()
+                                ));
+                            }
+                            Err(e) => {
+                                s.menu.note = Some(format!(
+                                    "Bound {} live, but could not save controls.ini ({e}).",
+                                    meta.label
+                                ));
+                            }
+                        }
                     }
                 }
-            } else {
-                match mouse::rebind_control(meta.key, vk) {
-                    Ok((name, path)) => {
-                        println!(
-                            "controls       rebound {} -> {} (written to {})",
-                            meta.key,
-                            name,
-                            path.display()
-                        );
-                        s.menu.note = Some(format!(
-                            "Bound {} -> {name} (saved to {}).",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
-                    }
-                    Err(e) => {
-                        s.menu.note = Some(format!(
-                            "Bound {} live, but could not save controls.ini ({e}).",
-                            meta.label
-                        ));
+                RebindTarget::Keymap { id, label, slot } => {
+                    if vk == 0x1B {
+                        s.menu.note = Some(larp_core::i18n::text("look.keybinds.note.cancelled").to_owned());
+                    } else if vk == 0x2E || vk == 0x08 {
+                        match crate::keymap::set_key(&id, slot, None) {
+                            Ok(()) => {
+                                let _ = crate::keymap::apply();
+                                match crate::keymap::save() {
+                                    Ok(_) => s.menu.note = Some(larp_core::i18n::format("look.keybinds.note.cleared_saved", &[&label, &(slot + 1)])),
+                                    Err(e) => s.menu.note = Some(larp_core::i18n::format("look.keybinds.note.cleared_unsaved", &[&label, &e])),
+                                }
+                            }
+                            Err(e) => s.menu.note = Some(larp_core::i18n::format("look.keybinds.note.clear_failed", &[&label, &e])),
+                        }
+                    } else if let Some(param) = crate::keymap::vk_to_key(vk) {
+                        match crate::keymap::set_key(&id, slot, Some(param)) {
+                            Ok(()) => {
+                                let _ = crate::keymap::apply();
+                                let pretty = crate::keymap::pretty_key(param);
+                                let conflict = crate::keymap::conflicts().into_iter().find(|c| c.first == id || c.second == id);
+                                let saved = crate::keymap::save();
+                                let mut msg = match saved {
+                                    Ok(_) => larp_core::i18n::format("look.keybinds.note.bound_saved", &[&label, &(slot + 1), &pretty]),
+                                    Err(e) => larp_core::i18n::format("look.keybinds.note.bound_unsaved", &[&label, &pretty, &e]),
+                                };
+                                if let Some(c) = conflict {
+                                    let other = if c.first == id { c.second } else { c.first };
+                                    msg.push_str(&larp_core::i18n::format(
+                                        "look.keybinds.note.conflict_with",
+                                        &[&crate::keymap::pretty_action(&other)],
+                                    ));
+                                }
+                                s.menu.note = Some(msg);
+                            }
+                            Err(e) => s.menu.note = Some(larp_core::i18n::format("look.keybinds.note.bind_failed", &[&label, &e])),
+                        }
+                    } else {
+                        s.menu.note = Some(larp_core::i18n::format("look.keybinds.note.cannot_bind", &[&format!("{vk:#04x}")]));
                     }
                 }
             }
@@ -520,6 +590,20 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         return block;
     }
+    if !classic(s) {
+        let fresh_vks: Vec<u8> = raw_vks
+            .iter()
+            .copied()
+            .filter(|vk| !prev_vks.contains(vk))
+            .collect();
+        let was_searching = s.menu.look.keybind_searching;
+        if super::look::handle_search_keys(s, &fresh_vks, raw_vks) {
+            if was_searching != s.menu.look.keybind_searching || !fresh_vks.is_empty() {
+                show(s);
+            }
+            return true;
+        }
+    }
     let mut act = pressed;
     match s.menu.repeat {
         _ if pressed & DIRECTIONS != 0 => {
@@ -545,6 +629,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.choosing = None;
+    s.menu.look.keybind_searching = false;
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
@@ -856,7 +941,7 @@ fn act_on_controls(s: &mut State, act: u32) {
             ControlRow::Bind(control_idx) => {
                 mouse::set_capturing_rebind(true);
                 s.menu.rebind = Some(Rebind {
-                    control_idx,
+                    target: RebindTarget::LegacyControl(control_idx),
                     wait_release: true,
                 });
                 s.menu.note = Some(

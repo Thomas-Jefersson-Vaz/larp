@@ -29,6 +29,12 @@ pub(super) struct Place {
     tab: usize,
     /// Per tab: the row picked (an index into the tab's rows).
     row: Vec<usize>,
+    /// Active slot (`0` or `1`) on the `Keybinds` tab, toggled with Left/Right.
+    pub(super) keybind_slot: usize,
+    /// Live filter text on the `Keybinds` tab.
+    pub(super) keybind_search: String,
+    /// Whether keyboard typing is currently directed into the keybind search box.
+    pub(super) keybind_searching: bool,
     /// Asking whether to reset the tab's options to their defaults.
     ask_reset: bool,
     /// Choosing a value of the row from its list (Enter opened it): the
@@ -59,6 +65,12 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
+    /// Search filter row on the `Keybinds` tab.
+    KeybindSearch,
+    /// One named binding in `crate::keymap::bindings()` by index.
+    Keybind(usize),
+    /// Resets every `crate::keymap` binding back to defaults (two presses).
+    KeybindResetAll,
 }
 
 struct Section {
@@ -78,6 +90,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.display",
         &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
+            ("look.section.hdr", &["+hdr", "+hdr_paper_white", "+hdr_max_nits"]),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
@@ -312,12 +325,177 @@ fn resolve_item(s: &State, placed: &mut [bool], k: &str, page: Page) -> Option<I
     Some(Item::Opt(o))
 }
 
+fn keybind_group_title(group: &str) -> &'static str {
+    match group {
+        "OnFoot" | "PrecisionAimContext" => "look.keybind.group.onfoot",
+        "InVehicle" => "look.keybind.group.invehicle",
+        "InteractionLockOn" => "look.keybind.group.interaction",
+        "map" => "look.keybind.group.map",
+        _ => "look.keybind.group.other",
+    }
+}
+
+/// Lower case, without the accents of the Latin letters (`Veículo` -> `veiculo`).
+fn fold_search(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ą' => 'a',
+            'ç' | 'ć' | 'č' => 'c',
+            'ď' => 'd',
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ę' | 'ě' => 'e',
+            'ğ' => 'g',
+            'ì' | 'í' | 'î' | 'ï' | 'ı' | 'ī' => 'i',
+            'ł' => 'l',
+            'ñ' | 'ń' | 'ň' => 'n',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' => 'o',
+            'ř' => 'r',
+            'ś' | 'š' | 'ş' => 's',
+            'ť' => 't',
+            'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' => 'u',
+            'ý' | 'ÿ' => 'y',
+            'ź' | 'ż' | 'ž' => 'z',
+            'ё' => 'е',
+            other => other,
+        })
+        .collect()
+}
+
+fn matches_keybind_search(b: &crate::keymap::Binding, query: &str) -> bool {
+    let query = query.trim();
+    if query.is_empty() {
+        return true;
+    }
+    let pretty = crate::keymap::pretty_action(&b.id);
+    let group_label = t(keybind_group_title(&b.group));
+    let k0 = b.keys[0].map(crate::keymap::pretty_key).unwrap_or_default();
+    let k1 = b.keys[1].map(crate::keymap::pretty_key).unwrap_or_default();
+    let haystack = fold_search(&format!("{pretty} {} {} {group_label} {k0} {k1}", b.id, b.group));
+    query.split_whitespace().all(|tok| haystack.contains(&fold_search(tok)))
+}
+
+fn keybinds_tab(query: &str) -> Tab {
+    let bindings = crate::keymap::bindings();
+    let mut mgmt = vec![Item::KeybindSearch];
+    if query.trim().is_empty() {
+        mgmt.push(Item::KeybindResetAll);
+    }
+    let mut sections: Vec<Section> = vec![Section {
+        title: "look.section.keybind_actions",
+        items: mgmt,
+    }];
+    let mut by_title: Vec<(&'static str, Vec<Item>)> = Vec::new();
+    for (idx, b) in bindings.iter().enumerate() {
+        if b.id.starts_with("0x") || (b.keys[0].is_none() && b.keys[1].is_none() && !b.differs()) {
+            continue;
+        }
+        if !matches_keybind_search(b, query) {
+            continue;
+        }
+        let title = keybind_group_title(&b.group);
+        if let Some((_, items)) = by_title.iter_mut().find(|(t, _)| *t == title) {
+            items.push(Item::Keybind(idx));
+        } else {
+            by_title.push((title, vec![Item::Keybind(idx)]));
+        }
+    }
+    for (title, items) in by_title {
+        sections.push(Section { title, items });
+    }
+    Tab { name: "look.tab.keybinds", sections }
+}
+
+/// Processes keyboard input for live keybind action search when active (or activated via `/` or `Ctrl+F`).
+pub(super) fn handle_search_keys(s: &mut State, fresh_vks: &[u8], held_vks: &[u8]) -> bool {
+    let tabs = tabs(s);
+    let n = tabs.len();
+    if n == 0 {
+        s.menu.look.keybind_searching = false;
+        return false;
+    }
+    let tab = s.menu.look.tab.min(n - 1);
+    if tabs[tab].name != "look.tab.keybinds" {
+        s.menu.look.keybind_searching = false;
+        return false;
+    }
+    s.menu.look.row.resize(n, 0);
+    if !s.menu.look.keybind_searching {
+        let ctrl_held = held_vks.iter().any(|&vk| matches!(vk, 0x11 | 0xA2 | 0xA3));
+        // `/` of the US layout (`0xBF`), of ABNT2 (`0xC1`) and the numpad's (`0x6F`).
+        let slash = fresh_vks.iter().any(|vk| matches!(vk, 0xBF | 0xC1 | 0x6F));
+        let start_search = slash || (ctrl_held && fresh_vks.contains(&0x46));
+        if start_search {
+            s.menu.look.keybind_searching = true;
+            s.menu.look.row[tab] = 0;
+            return true;
+        }
+        return false;
+    }
+    for &vk in fresh_vks {
+        match vk {
+            0x1B => {
+                if !s.menu.look.keybind_search.is_empty() {
+                    s.menu.look.keybind_search.clear();
+                }
+                s.menu.look.keybind_searching = false;
+                s.menu.look.row[tab] = 0;
+            }
+            0x0D | 0x28 => {
+                s.menu.look.keybind_searching = false;
+                let filtered = rows(&keybinds_tab(&s.menu.look.keybind_search));
+                let first_match = filtered
+                    .iter()
+                    .position(|i| matches!(i, Item::Keybind(_)))
+                    .unwrap_or(0);
+                s.menu.look.row[tab] = first_match;
+            }
+            0x08 => {
+                s.menu.look.keybind_search.pop();
+                s.menu.look.row[tab] = 0;
+            }
+            0x2E => {
+                s.menu.look.keybind_search.clear();
+                s.menu.look.row[tab] = 0;
+            }
+            0x41..=0x5A => {
+                if s.menu.look.keybind_search.len() < 32 {
+                    s.menu.look.keybind_search.push(((vk - 0x41) + b'a') as char);
+                    s.menu.look.row[tab] = 0;
+                }
+            }
+            0x30..=0x39 => {
+                if s.menu.look.keybind_search.len() < 32 {
+                    s.menu.look.keybind_search.push(((vk - 0x30) + b'0') as char);
+                    s.menu.look.row[tab] = 0;
+                }
+            }
+            0x60..=0x69 => {
+                if s.menu.look.keybind_search.len() < 32 {
+                    s.menu.look.keybind_search.push(((vk - 0x60) + b'0') as char);
+                    s.menu.look.row[tab] = 0;
+                }
+            }
+            0x20 | 0xBD => {
+                if s.menu.look.keybind_search.len() < 32
+                    && !s.menu.look.keybind_search.is_empty()
+                    && !s.menu.look.keybind_search.ends_with(' ')
+                {
+                    s.menu.look.keybind_search.push(' ');
+                    s.menu.look.row[tab] = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 /// The tabs with the options there are, every option in one of them.
 fn tabs(s: &State) -> Vec<Tab> {
     let mut placed = vec![false; s.opts.len()];
-    let mut tabs: Vec<Tab> = LAYOUT
-        .iter()
-        .map(|(name, sections)| Tab {
+    let mut tabs: Vec<Tab> = Vec::new();
+    for (name, sections) in LAYOUT {
+        tabs.push(Tab {
             name,
             sections: sections
                 .iter()
@@ -326,8 +504,11 @@ fn tabs(s: &State) -> Vec<Tab> {
                     items: keys.iter().filter_map(|&k| resolve_item(s, &mut placed, k, Page::Picture)).collect(),
                 })
                 .collect(),
-        })
-        .collect();
+        });
+        if *name == "look.tab.controls" {
+            tabs.push(keybinds_tab(&s.menu.look.keybind_search));
+        }
+    }
     // Tested options this layout does not name: under "Other" in the first tab.
     let other: Vec<Item> = (0..s.opts.len())
         .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
@@ -428,7 +609,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import => {}
+        Item::Restart | Item::Export | Item::Import | Item::KeybindSearch | Item::Keybind(_) | Item::KeybindResetAll => {}
     }
 }
 
@@ -442,6 +623,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
+    let armed_keybind_reset = s.menu.note.as_deref() == Some(t("look.keybinds.reset_all.again"));
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
@@ -482,11 +664,15 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.look.row[tab] = (at + 1) % list.len();
     } else if act & PREV_PAGE != 0 {
+        s.menu.look.keybind_searching = false;
         s.menu.look.tab = (tab + n - 1) % n;
     } else if act & NEXT_PAGE != 0 {
+        s.menu.look.keybind_searching = false;
         s.menu.look.tab = (tab + 1) % n;
     } else if act & RESET_ALL != 0 {
-        s.menu.look.ask_reset = true;
+        if list.iter().any(|i| matches!(i, Item::Opt(_))) {
+            s.menu.look.ask_reset = true;
+        }
     } else if act & CONFIRM != 0
         && let Some((n, now)) = list.get(at).and_then(|i| values_of(s, i))
         && n > 2
@@ -511,6 +697,46 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                         s.menu.note = Some(t("look.restart.again").to_owned());
                     } else if !super::extra::restart() {
                         s.menu.note = Some(t("look.restart.failed").to_owned());
+                    }
+                }
+            }
+            Some(Item::KeybindSearch) => {
+                if act & CONFIRM != 0 {
+                    s.menu.look.keybind_searching = true;
+                } else if act & RESET != 0 {
+                    s.menu.look.keybind_search.clear();
+                    s.menu.look.keybind_searching = false;
+                }
+            }
+            Some(Item::KeybindResetAll) => {
+                if act & CONFIRM != 0 {
+                    if !armed_keybind_reset {
+                        s.menu.note = Some(t("look.keybinds.reset_all.again").to_owned());
+                    } else {
+                        crate::keymap::reset_all();
+                        let _ = crate::keymap::apply();
+                        let _ = crate::keymap::save();
+                        s.menu.note = Some(t("look.keybinds.reset_all.done").to_owned());
+                    }
+                }
+            }
+            Some(&Item::Keybind(idx)) => {
+                let bindings = crate::keymap::bindings();
+                if let Some(b) = bindings.get(idx) {
+                    if act & (LEFT | RIGHT) != 0 {
+                        s.menu.look.keybind_slot = 1 - (s.menu.look.keybind_slot & 1);
+                    } else if act & RESET != 0 {
+                        if let Ok(()) = crate::keymap::reset(&b.id) {
+                            let _ = crate::keymap::apply();
+                            let _ = crate::keymap::save();
+                            s.menu.note = Some(larp_core::i18n::format(
+                                "look.keybinds.note.reset_one",
+                                &[&crate::keymap::pretty_action(&b.id)],
+                            ));
+                        }
+                    } else if act & CONFIRM != 0 {
+                        let slot = s.menu.look.keybind_slot & 1;
+                        menu::start_keymap_rebind(s, b.id.clone(), crate::keymap::pretty_action(&b.id), slot);
                     }
                 }
             }
@@ -592,19 +818,33 @@ pub(super) fn act_on(s: &mut State, act: u32) {
 }
 
 /// A row's control at the right of the list.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Control {
     /// Off or on, as a switch.
     Switch(bool),
     /// One of a list: the value, its place ("2 / 5") and both arrows.
     Choice,
+    /// Direct trigger button (`Export`, `Import`, `Restart`, `Reset All`).
+    Action,
+    /// Search input bar on the `Keybinds` tab.
+    Search { active: bool },
+    /// Two keybind slots rendered as keycaps; `active_slot` is 0 or 1, `capturing` highlights live capture.
+    Keypair { active_slot: usize, capturing: Option<usize> },
 }
 
 /// A line of the list as it is laid out.
 #[derive(Clone)]
 enum Line {
     Heading(String),
-    Row { label: String, value: String, values: Vec<String>, control: Control, dim: bool, pending: bool },
+    Row {
+        label: String,
+        value: String,
+        secondary: String,
+        values: Vec<String>,
+        control: Control,
+        dim: bool,
+        pending: bool,
+    },
 }
 
 /// What the picture shows, read from the state under its lock, so that the
@@ -613,6 +853,7 @@ enum Line {
 struct View {
     chinese: bool,
     title: String,
+    tab_groups: Vec<(String, String)>,
     tabs: Vec<String>,
     tab: usize,
     lines: Vec<Line>,
@@ -629,6 +870,8 @@ struct View {
     see: u8,
     /// The text's own scale (letters and button prompts, not the layout).
     text: f32,
+    hdr_active: bool,
+    capturing: bool,
     words: Words,
 }
 
@@ -685,10 +928,22 @@ fn view(s: &State) -> View {
     let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
     let style_words = [t("look.menu_style.new").to_owned(), t("look.menu_style.classic").to_owned()];
     let console_words = [console_name(false).to_owned(), console_name(true).to_owned()];
+    let all_bindings = crate::keymap::bindings();
+    let rebinding = menu::rebinding_keymap(s).map(|(id, slot)| (id.to_owned(), slot));
+    let keybind_slot = s.menu.look.keybind_slot & 1;
     let mut lines = Vec::new();
     let mut picked = 0;
     let mut n = 0;
     let mut pending_any = false;
+    let empty_row = |label: String, value: String, values: Vec<String>, control: Control, dim: bool, pending: bool| Line::Row {
+        label,
+        value,
+        secondary: String::new(),
+        values,
+        control,
+        dim,
+        pending,
+    };
     for section in &tabs[tab].sections {
         lines.push(Line::Heading(upper(t(section.title), chinese)));
         for item in &section.items {
@@ -697,72 +952,122 @@ fn view(s: &State) -> View {
             }
             n += 1;
             lines.push(match *item {
-                Item::Style => Line::Row {
-                    label: t("look.menu_style.label").to_owned(),
-                    value: style_words[usize::from(menu::classic(s))].clone(),
-                    values: style_words.to_vec(),
-                    control: Control::Choice,
-                    dim: false,
-                    pending: false,
-                },
-                Item::Export => Line::Row {
-                    label: t("look.share.export.label").to_owned(),
-                    value: t("look.share.export.value").to_owned(),
-                    values: vec![t("look.share.export.value").to_owned()],
-                    control: Control::Choice,
-                    dim: false,
-                    pending: false,
-                },
-                Item::Import => Line::Row {
-                    label: t("look.share.import.label").to_owned(),
-                    value: t("look.share.import.value").to_owned(),
-                    values: vec![t("look.share.import.value").to_owned()],
-                    control: Control::Choice,
-                    dim: false,
-                    pending: false,
-                },
-                Item::Restart => Line::Row {
-                    label: t("look.restart.label").to_owned(),
-                    value: t("look.restart.value").to_owned(),
-                    values: vec![t("look.restart.value").to_owned()],
-                    control: Control::Choice,
-                    dim: false,
-                    pending: false,
-                },
+                Item::Style => empty_row(
+                    t("look.menu_style.label").to_owned(),
+                    style_words[usize::from(menu::classic(s))].clone(),
+                    style_words.to_vec(),
+                    Control::Choice,
+                    false,
+                    false,
+                ),
+                Item::Export => empty_row(
+                    t("look.share.export.label").to_owned(),
+                    t("look.share.export.value").to_owned(),
+                    vec![t("look.share.export.value").to_owned()],
+                    Control::Action,
+                    false,
+                    false,
+                ),
+                Item::Import => empty_row(
+                    t("look.share.import.label").to_owned(),
+                    t("look.share.import.value").to_owned(),
+                    vec![t("look.share.import.value").to_owned()],
+                    Control::Action,
+                    false,
+                    false,
+                ),
+                Item::Restart => empty_row(
+                    t("look.restart.label").to_owned(),
+                    t("look.restart.value").to_owned(),
+                    vec![t("look.restart.value").to_owned()],
+                    Control::Action,
+                    false,
+                    false,
+                ),
+                Item::KeybindSearch => {
+                    let query = s.menu.look.keybind_search.trim();
+                    let active = s.menu.look.keybind_searching;
+                    let shown = if active {
+                        format!("{}|", s.menu.look.keybind_search)
+                    } else if query.is_empty() {
+                        t("look.keybinds.search.placeholder").to_owned()
+                    } else {
+                        s.menu.look.keybind_search.clone()
+                    };
+                    let match_count = if query.is_empty() {
+                        String::new()
+                    } else {
+                        list.iter().filter(|i| matches!(i, Item::Keybind(_))).count().to_string()
+                    };
+                    Line::Row {
+                        label: t("look.keybinds.search.label").to_owned(),
+                        value: shown,
+                        secondary: match_count,
+                        values: Vec::new(),
+                        control: Control::Search { active },
+                        dim: !active && query.is_empty(),
+                        pending: !query.is_empty(),
+                    }
+                }
+                Item::KeybindResetAll => empty_row(
+                    t("look.keybinds.reset_all.label").to_owned(),
+                    t("look.keybinds.reset_all.value").to_owned(),
+                    vec![t("look.keybinds.reset_all.value").to_owned()],
+                    Control::Action,
+                    false,
+                    false,
+                ),
+                Item::Keybind(idx) => {
+                    if let Some(b) = all_bindings.get(idx) {
+                        let slot_txt = |k: Option<u32>| k.map(crate::keymap::pretty_key).unwrap_or_else(|| "—".to_owned());
+                        let cap = rebinding.as_ref().and_then(|(id, slot)| (*id == b.id).then_some(*slot));
+                        Line::Row {
+                            label: crate::keymap::pretty_action(&b.id),
+                            value: slot_txt(b.keys[0]),
+                            secondary: slot_txt(b.keys[1]),
+                            values: Vec::new(),
+                            control: Control::Keypair { active_slot: keybind_slot, capturing: cap },
+                            dim: false,
+                            pending: b.differs(),
+                        }
+                    } else {
+                        empty_row(String::new(), "—".to_owned(), Vec::new(), Control::Action, true, false)
+                    }
+                }
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
                     let pending = on != crate::vehicle::keyboard_driving();
                     pending_any |= pending;
-                    Line::Row {
-                        label: t("controls.keyboard_driving.label").to_owned(),
-                        value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
-                        values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
-                        control: Control::Switch(on),
-                        dim: false,
+                    empty_row(
+                        t("controls.keyboard_driving.label").to_owned(),
+                        t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+                        vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
+                        Control::Switch(on),
+                        false,
                         pending,
-                    }
+                    )
                 }
-                Item::Text => Line::Row {
-                    label: t("look.text.label").to_owned(),
-                    value: t(text_size(s).1).to_owned(),
-                    values: TEXTS.iter().map(|x| t(x.1).to_owned()).collect(),
-                    control: Control::Choice,
-                    dim: false,
-                    pending: false,
-                },
+                Item::Text => empty_row(
+                    t("look.text.label").to_owned(),
+                    t(text_size(s).1).to_owned(),
+                    TEXTS.iter().map(|x| t(x.1).to_owned()).collect(),
+                    Control::Choice,
+                    false,
+                    false,
+                ),
                 Item::Heap => {
                     let read = super::extra::heap();
                     let pending = super::extra::asked().is_some_and(|a| Some(Some(a)) != read);
                     pending_any |= pending;
                     let shown = super::extra::asked().map(Some).or(read);
-                    Line::Row {
-                        label: t("look.heap.label").to_owned(),
-                        value: shown.map_or_else(|| t("look.heap.unknown").to_owned(), heap_name),
-                        values: super::extra::HEAPS.iter().map(|&mb| heap_name(Some(mb))).collect(),
-                        control: Control::Choice,
-                        dim: read.is_none(),
+                    empty_row(
+                        t("look.heap.label").to_owned(),
+                        shown.map_or_else(|| t("look.heap.unknown").to_owned(), heap_name),
+                        super::extra::HEAPS.iter().map(|&mb| heap_name(Some(mb))).collect(),
+                        Control::Choice,
+                        read.is_none(),
                         pending,
-                    }
+                    )
                 }
                 Item::Start(i) => {
                     let o = &super::extra::STARTS[i];
@@ -770,49 +1075,49 @@ fn view(s: &State) -> View {
                     let fixed = super::extra::fixed(i);
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
-                    Line::Row {
-                        label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: values[at].clone(),
-                        control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
+                    empty_row(
+                        t(&format!("look.start.{}.label", o.key)).to_owned(),
+                        values[at].clone(),
                         values,
-                        dim: fixed,
-                        pending: false,
-                    }
+                        if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
+                        fixed,
+                        false,
+                    )
                 }
-                Item::See => Line::Row {
-                    label: t("look.see.label").to_owned(),
-                    value: format!("{} %", menu::see(s)),
-                    values: menu::SEES.iter().map(|v| format!("{v} %")).collect(),
-                    control: Control::Choice,
-                    dim: false,
-                    pending: false,
-                },
+                Item::See => empty_row(
+                    t("look.see.label").to_owned(),
+                    format!("{} %", menu::see(s)),
+                    menu::SEES.iter().map(|v| format!("{v} %")).collect(),
+                    Control::Choice,
+                    false,
+                    false,
+                ),
                 Item::Console => {
                     let chosen = menu::series_s(s);
                     let running = crate::console::current() == crate::console::Console::SeriesS;
                     let pending = !menu::console_fixed() && chosen != running;
                     pending_any |= pending;
-                    Line::Row {
-                        label: t("look.console.label").to_owned(),
-                        value: console_words[usize::from(chosen)].clone(),
-                        values: console_words.to_vec(),
-                        control: Control::Choice,
-                        dim: menu::console_fixed(),
+                    empty_row(
+                        t("look.console.label").to_owned(),
+                        console_words[usize::from(chosen)].clone(),
+                        console_words.to_vec(),
+                        Control::Choice,
+                        menu::console_fixed(),
                         pending,
-                    }
+                    )
                 }
                 Item::Opt(o) => {
                     let opt = &s.opts[o];
                     let label = menu::setting_label(opt.def).to_owned();
                     match &opt.env {
-                        Some((text, _)) => Line::Row {
+                        Some((text, _)) => empty_row(
                             label,
-                            value: text.clone(),
-                            values: vec![text.clone()],
-                            control: Control::Choice,
-                            dim: true,
-                            pending: false,
-                        },
+                            text.clone(),
+                            vec![text.clone()],
+                            Control::Choice,
+                            true,
+                            false,
+                        ),
                         None => {
                             let values: Vec<String> = std::iter::once(opt.display_text(None))
                                 .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
@@ -826,7 +1131,7 @@ fn view(s: &State) -> View {
                             pending_any |= pending;
                             let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
                             let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
-                            Line::Row { label, value, values, control, dim: unused(s, opt), pending }
+                            empty_row(label, value, values, control, unused(s, opt), pending)
                         }
                     }
                 }
@@ -896,6 +1201,7 @@ fn view(s: &State) -> View {
                 o.key,
                 "display_mode"
                     | "graphics_preset"
+                    | "hdr_paper_white"
                     | "ds_trigger_strength"
                     | "ds_lightbar"
                     | "haptics_gain"
@@ -917,6 +1223,68 @@ fn view(s: &State) -> View {
                 notes,
             )
         }
+        Some(&Item::Keybind(idx)) => {
+            if let Some(b) = all_bindings.get(idx) {
+                let mut options = Vec::with_capacity(2);
+                for slot in 0..2 {
+                    let cur = b.keys[slot].map(crate::keymap::pretty_key).unwrap_or_else(|| t("look.keybinds.unbound").to_owned());
+                    let def = b.defaults[slot].map(crate::keymap::pretty_key).unwrap_or_else(|| t("look.keybinds.unbound").to_owned());
+                    let tag = larp_core::i18n::format(
+                        if slot == 0 { "look.keybinds.slot_primary" } else { "look.keybinds.slot_secondary" },
+                        &[&cur, &def],
+                    );
+                    options.push((tag, keybind_slot == slot));
+                }
+                let mut notes = Vec::new();
+                if rebinding.as_ref().is_some_and(|(id, _)| *id == b.id) {
+                    notes.push(t("look.keybinds.listening_hint").to_owned());
+                } else {
+                    notes.push(format!("\t{}", t("look.keybinds.usage_hint")));
+                }
+                for conflict in crate::keymap::conflicts() {
+                    let other = if conflict.first == b.id {
+                        Some(&conflict.second)
+                    } else if conflict.second == b.id {
+                        Some(&conflict.first)
+                    } else {
+                        None
+                    };
+                    if let Some(other) = other {
+                        let key_name = conflict.key.strip_prefix("KEY_").unwrap_or(&conflict.key).replace('_', " ");
+                        let other_label = crate::keymap::pretty_action(other);
+                        notes.push(larp_core::i18n::format("look.keybinds.conflict_note", &[&key_name, &other_label]));
+                    }
+                }
+                (
+                    crate::keymap::pretty_action(&b.id),
+                    t("look.keybinds.item_about").to_owned(),
+                    options,
+                    notes,
+                )
+            } else {
+                (String::new(), String::new(), Vec::new(), Vec::new())
+            }
+        }
+        Some(Item::KeybindSearch) => {
+            let mut notes = Vec::new();
+            if s.menu.look.keybind_searching {
+                notes.push(t("look.keybinds.search.typing_hint").to_owned());
+            } else {
+                notes.push(format!("\t{}", t("look.keybinds.search.usage_hint")));
+            }
+            (
+                t("look.keybinds.search.label").to_owned(),
+                t("look.keybinds.search.about").to_owned(),
+                Vec::new(),
+                notes,
+            )
+        }
+        Some(Item::KeybindResetAll) => (
+            t("look.keybinds.reset_all.label").to_owned(),
+            t("look.keybinds.reset_all.about").to_owned(),
+            Vec::new(),
+            vec![format!("\t{}", t("look.keybinds.reset_all.note"))],
+        ),
         Some(Item::See) => (
             t("look.see.label").to_owned(),
             t("look.see.about").to_owned(),
@@ -992,12 +1360,25 @@ fn view(s: &State) -> View {
     }
     let foot_note = match &s.menu.note {
         Some(note) => Some(note.clone()),
+        None if s.menu.look.keybind_searching => Some(t("look.keybinds.search.typing_hint").to_owned()),
         None if pending_any => Some(t("look.pending_restart").to_owned()),
         None => None,
     };
+    let tab_groups = tabs
+        .iter()
+        .map(|t_| {
+            let group_key = match t_.name {
+                "look.tab.display" | "look.tab.hud" | "look.tab.memory" => "look.side.system",
+                "look.tab.controls" | "look.tab.keybinds" => "look.side.input",
+                _ => "look.side.graphics",
+            };
+            (upper(t(group_key), chinese), upper(t(t_.name), chinese))
+        })
+        .collect();
     View {
         chinese,
         title: t("look.title").to_owned(),
+        tab_groups,
         tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
         tab,
         lines,
@@ -1012,6 +1393,8 @@ fn view(s: &State) -> View {
         ask_reset: s.menu.look.ask_reset,
         see: menu::see(s),
         text: text_size(s).2,
+        hdr_active: larp_gpu::hdr::hdr_active(),
+        capturing: rebinding.is_some() || s.menu.look.keybind_searching,
         words: Words {
             options: t("look.options").to_owned(),
             buttons: [
@@ -1115,20 +1498,31 @@ pub(super) fn show(s: &State) -> bool {
 
 type Rgb = (u8, u8, u8);
 
-const PLUM_TL: Rgb = (0x5A, 0x2E, 0x63);
-const PLUM_BL: Rgb = (0x45, 0x24, 0x56);
-const PLUM_TR: Rgb = (0x92, 0x4D, 0x8A);
-const PLUM_BR: Rgb = (0x5B, 0x25, 0x65);
-const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
-const IVORY: Rgb = (0xFB, 0xF3, 0xED);
-const LILAC: Rgb = (0xD5, 0xA2, 0xD4);
-const INK: Rgb = (0x24, 0x00, 0x38);
-const PINK: Rgb = (0xFD, 0x74, 0xAF);
-const DIM: Rgb = (0xB8, 0x9C, 0xC0);
+const BG_TL: Rgb = (0x0B, 0x0F, 0x17);
+const BG_BL: Rgb = (0x07, 0x0A, 0x10);
+const BG_TR: Rgb = (0x10, 0x18, 0x24);
+const BG_BR: Rgb = (0x09, 0x0D, 0x15);
+const PANEL_BG: Rgb = (0x10, 0x15, 0x20);
+const PANEL_BORDER: Rgb = (0x22, 0x2C, 0x3C);
+const CARD_BG: Rgb = (0x13, 0x19, 0x25);
+const CARD_BORDER: Rgb = (0x20, 0x2A, 0x3A);
+const CARD_PICKED: Rgb = (0x15, 0x26, 0x38);
+const CHIP_BG: Rgb = (0x1A, 0x22, 0x30);
+const CHIP_BORDER: Rgb = (0x30, 0x3E, 0x52);
+const CYAN: Rgb = (0x22, 0xD3, 0xEE);
+const CYAN_SOFT: Rgb = (0x67, 0xE8, 0xF9);
+const CYAN_DARK: Rgb = (0x10, 0x3B, 0x4A);
+const AMBER: Rgb = (0xFB, 0x92, 0x3C);
+const AMBER_DARK: Rgb = (0x45, 0x22, 0x0C);
+const WHITE: Rgb = (0xF1, 0xF5, 0xF9);
+const PURE_WHITE: Rgb = (0xFF, 0xFF, 0xFF);
+const MUTED: Rgb = (0x94, 0xA3, 0xB8);
+const DIM: Rgb = (0x64, 0x74, 0x8B);
+const INK: Rgb = (0x08, 0x10, 0x18);
 
-const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
-const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
-const BODY_FACE: &str = "Verdana";
+const TITLE_FACE: &str = "Segoe UI";
+const HEAD_FACE: &str = "Segoe UI";
+const BODY_FACE: &str = "Segoe UI";
 const CHINESE_FACE: &str = "Microsoft YaHei UI";
 
 #[repr(C)]
@@ -1286,7 +1680,7 @@ impl Canvas {
     fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
         let f = self.font(font);
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let top = mid - font.1 as f32 * if font.0 == BODY_FACE { 0.70 } else { 0.62 };
+        let top = mid - font.1 as f32 * 0.67;
         // SAFETY: our DC and font; the text is ours.
         unsafe {
             SelectObject(self.dc, f);
@@ -1381,13 +1775,6 @@ impl Canvas {
         }
     }
 
-    fn outline(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, rgb: Rgb, a: f32) {
-        self.rect(x0, y0, x1, y0 + t, rgb, a, true);
-        self.rect(x0, y1 - t, x1, y1, rgb, a, true);
-        self.rect(x0, y0 + t, x0 + t, y1 - t, rgb, a, true);
-        self.rect(x1 - t, y0 + t, x1, y1 - t, rgb, a, true);
-    }
-
     /// A shape by its signed distance (negative inside) over its box, smoothed at the edge.
     fn shape(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), rgb: Rgb, a: f32, solid: bool, d: impl Fn(f32, f32) -> f32) {
         let (w, h) = (self.w, self.h);
@@ -1408,6 +1795,30 @@ impl Canvas {
         self.shape((x, y, x + w, y + h), rgb, 1.0, true, |px, py| {
             let qx = px.clamp(ax, bx);
             ((px - qx).powi(2) + (py - cy).powi(2)).sqrt() - r
+        });
+    }
+
+    fn rounded_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, rgb: Rgb, a: f32, solid: bool) {
+        let r = r.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5).max(0.0);
+        let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+        let (hx, hy) = ((x1 - x0) * 0.5 - r, (y1 - y0) * 0.5 - r);
+        self.shape((x0, y0, x1, y1), rgb, a, solid, |px, py| {
+            let dx = (px - cx).abs() - hx;
+            let dy = (py - cy).abs() - hy;
+            dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r
+        });
+    }
+
+    fn rounded_outline(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, t: f32, rgb: Rgb, a: f32) {
+        let r = r.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5).max(0.0);
+        let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+        let (hx, hy) = ((x1 - x0) * 0.5 - r, (y1 - y0) * 0.5 - r);
+        let half_t = t * 0.5;
+        self.shape((x0 - half_t, y0 - half_t, x1 + half_t, y1 + half_t), rgb, a, true, |px, py| {
+            let dx = (px - cx).abs() - hx;
+            let dy = (py - cy).abs() - hy;
+            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+            dist.abs() - half_t
         });
     }
 
@@ -1494,79 +1905,168 @@ impl Geo {
     }
 }
 
-/// A row's control at the right of the list, its middle at `mid`.
+/// A row's control at the right of the card, ending at `right_edge`.
 #[allow(clippy::too_many_arguments)]
 fn draw_control(
     c: &mut Canvas,
     geo: Geo,
     control: Control,
     value: &str,
+    secondary: &str,
     values: &[String],
     mid: f32,
-    arrow_right: f32,
+    right_edge: f32,
     picked: bool,
     dim: bool,
     font: Font,
     label_end: f32,
     yes_no: (&str, &str),
 ) {
-    let ink = if picked { INK } else if dim { DIM } else { WHITE };
-    let chevron_h = geo.s(17.0);
+    let ink = if picked { PURE_WHITE } else if dim { DIM } else { WHITE };
+    let chevron_h = geo.s(15.0);
     match control {
         Control::Switch(on) => {
-            // The word, then the switch at the right.
-            let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));
-            let track = if on { PINK } else if picked { (0xB9, 0xA6, 0xBE) } else { (0x8F, 0x7B, 0x96) };
+            let (wd, ht) = (geo.s(54.0), geo.s(26.0));
+            let x = right_edge - wd;
+            let track = if on { CYAN } else { CHIP_BG };
             c.capsule(x, mid - ht / 2.0, wd, ht, track);
-            let r = ht / 2.0 - geo.s(3.0);
+            if !on {
+                c.rounded_outline(x, mid - ht / 2.0, x + wd, mid + ht / 2.0, ht / 2.0, geo.s(1.4).max(1.0), CHIP_BORDER, 1.0);
+            }
+            let r = ht / 2.0 - geo.s(3.5);
             let cx = if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
-            c.disc(cx, mid, r, IVORY);
-            c.text_right(geo.x(855.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
+            c.disc(cx, mid, r, if on { INK } else { PURE_WHITE });
+            c.text_right(x - geo.s(14.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, if on { CYAN_SOFT } else { MUTED });
         }
         Control::Choice => {
-            // As Darner's: the value, its place in the list ("1 / 4"), then both arrows at the right.
-            let left = geo.x(arrow_right - 36.0);
-            let right = geo.x(arrow_right);
+            let right_x = right_edge - geo.s(8.0);
+            let left_x = right_edge - geo.s(34.0);
+            let mut end = if values.len() > 1 { right_edge - geo.s(52.0) } else { right_edge };
             let at = values.iter().position(|v| v == value);
-            let mut end = geo.x(855.0);
             if let (Some(i), true) = (at, values.len() > 1) {
-                let count = format!("{}  /  {}", i + 1, values.len());
-                c.text_right(end, mid, &count, font, ink);
-                end -= c.width(&count, font) + geo.s(26.0);
+                let count = format!("{}/{}", i + 1, values.len());
+                let cf = (BODY_FACE, geo.px(17.0), 400);
+                c.text_right(end, mid, &count, cf, MUTED);
+                end -= c.width(&count, cf) + geo.s(14.0);
             }
-            let room = (end - label_end - geo.s(40.0)).max(geo.s(200.0));
+            let room = (end - label_end - geo.s(28.0)).max(geo.s(160.0));
             let shown = c.fitted(value, font, room);
-            c.text_right(end, mid, &shown, font, ink);
+            c.text_right(end, mid, &shown, font, if picked { CYAN_SOFT } else { ink });
             if values.len() > 1 {
-                c.chevron(left, mid, chevron_h, false, ink);
-                c.chevron(right, mid, chevron_h, true, ink);
+                let ch_col = if picked { CYAN } else { MUTED };
+                c.chevron(left_x, mid, chevron_h, false, ch_col);
+                c.chevron(right_x, mid, chevron_h, true, ch_col);
+            }
+        }
+        Control::Action => {
+            let pad_x = geo.s(18.0);
+            let tw = c.width(value, font).min(geo.s(210.0));
+            let bw = tw + pad_x * 2.0;
+            let bh = geo.s(32.0);
+            let bx0 = right_edge - bw;
+            let fill = if picked { CYAN_DARK } else { CHIP_BG };
+            let border = if picked { CYAN } else { CHIP_BORDER };
+            c.rounded_rect(bx0, mid - bh / 2.0, right_edge, mid + bh / 2.0, geo.s(8.0), fill, 1.0, true);
+            c.rounded_outline(bx0, mid - bh / 2.0, right_edge, mid + bh / 2.0, geo.s(8.0), geo.s(1.4).max(1.0), border, 1.0);
+            let shown = c.fitted(value, font, tw);
+            let sw = c.width(&shown, font);
+            c.text(bx0 + (bw - sw) / 2.0, mid, &shown, font, if picked { PURE_WHITE } else { WHITE });
+        }
+        Control::Search { active } => {
+            let bw = geo.s(380.0);
+            let bh = geo.s(34.0);
+            let bx0 = right_edge - bw;
+            let (by0, by1) = (mid - bh / 2.0, mid + bh / 2.0);
+            let (fill, border, text_col) = if active {
+                (AMBER_DARK, AMBER, PURE_WHITE)
+            } else if picked {
+                (CYAN_DARK, CYAN, if dim { MUTED } else { PURE_WHITE })
+            } else {
+                (CHIP_BG, CHIP_BORDER, if dim { DIM } else { WHITE })
+            };
+            c.rounded_rect(bx0, by0, right_edge, by1, geo.s(8.0), fill, 1.0, true);
+            c.rounded_outline(
+                bx0,
+                by0,
+                right_edge,
+                by1,
+                geo.s(8.0),
+                geo.s(if active || picked { 1.7 } else { 1.2 }).max(1.0),
+                border,
+                1.0,
+            );
+            let mut text_room = bw - geo.s(24.0);
+            if !secondary.is_empty() {
+                let cf = (BODY_FACE, geo.px(15.0), 700);
+                let cw = (c.width(secondary, cf) + geo.s(16.0)).max(geo.s(28.0));
+                let cx1 = right_edge - geo.s(6.0);
+                let cx0 = cx1 - cw;
+                let ch = geo.s(22.0);
+                c.rounded_rect(cx0, mid - ch / 2.0, cx1, mid + ch / 2.0, geo.s(6.0), PANEL_BG, 0.95, true);
+                let sw = c.width(secondary, cf);
+                c.text(cx0 + (cw - sw) / 2.0, mid, secondary, cf, if active { AMBER } else { CYAN_SOFT });
+                text_room = (cx0 - bx0 - geo.s(20.0)).max(geo.s(80.0));
+            }
+            let shown = c.fitted(value, font, text_room);
+            c.text(bx0 + geo.s(12.0), mid, &shown, font, text_col);
+        }
+        Control::Keypair { active_slot, capturing } => {
+            let kf = (BODY_FACE, geo.px(18.0), 600);
+            let chip_h = geo.s(32.0);
+            let gap = geo.s(10.0);
+            let slots = [(0usize, value), (1usize, secondary)];
+            let widths: [f32; 2] = slots.map(|(_, txt)| (c.width(txt, kf) + geo.s(24.0)).clamp(geo.s(92.0), geo.s(176.0)));
+            let xs = [right_edge - widths[1] - gap - widths[0], right_edge - widths[1]];
+            for ((slot, txt), (x0, wd)) in slots.into_iter().zip(xs.into_iter().zip(widths)) {
+                let x1 = x0 + wd;
+                let y0 = mid - chip_h / 2.0;
+                let y1 = mid + chip_h / 2.0;
+                let is_capturing = capturing == Some(slot);
+                let is_active = picked && active_slot == slot;
+                let (fill, border, text_col) = if is_capturing {
+                    (AMBER_DARK, AMBER, AMBER)
+                } else if is_active {
+                    (CYAN_DARK, CYAN, PURE_WHITE)
+                } else if picked {
+                    (CHIP_BG, CHIP_BORDER, WHITE)
+                } else {
+                    (CHIP_BG, CARD_BORDER, if dim { DIM } else { MUTED })
+                };
+                c.rounded_rect(x0, y0, x1, y1, geo.s(7.0), fill, 1.0, true);
+                c.rounded_outline(x0, y0, x1, y1, geo.s(7.0), geo.s(if is_active || is_capturing { 1.8 } else { 1.2 }).max(1.0), border, 1.0);
+                let shown = c.fitted(txt, kf, wd - geo.s(14.0));
+                let tw = c.width(&shown, kf);
+                c.text(x0 + (wd - tw) / 2.0, mid, &shown, kf, text_col);
             }
         }
     }
 }
 
-/// A button's word and its key at the foot, ending at `right`. Where it begins.
+/// A button's word and its key badge at the foot, ending at `right`. Returns left x.
 #[allow(clippy::too_many_arguments)]
 fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: char, pad: bool, px: u32) -> f32 {
-    let r = geo.s(17.0) * geo.text;
-    let gap = geo.s(14.0) * geo.text;
-    let key_font = (HEAD_FACE, geo.px(19.0), 400);
+    let r = geo.s(15.0) * geo.text;
+    let gap = geo.s(10.0) * geo.text;
+    let key_font = (HEAD_FACE, geo.px(16.0), 700);
     let boxed = |c: &mut Canvas, k: &str| {
         let kw = c.width(k, key_font);
-        let key_w = kw + geo.s(22.0);
-        c.outline(right - key_w, mid - r, right, mid + r, geo.s(2.0).max(1.0), WHITE, 1.0);
-        c.text(right - key_w + geo.s(11.0), mid, k, key_font, WHITE);
+        let key_w = (kw + geo.s(20.0)).max(geo.s(32.0));
+        let (x0, y0, x1, y1) = (right - key_w, mid - r, right, mid + r);
+        c.rounded_rect(x0, y0, x1, y1, geo.s(6.0), CHIP_BG, 1.0, true);
+        c.rounded_outline(x0, y0, x1, y1, geo.s(6.0), geo.s(1.3).max(1.0), CHIP_BORDER, 1.0);
+        c.text(x0 + (key_w - kw) / 2.0, mid, k, key_font, CYAN_SOFT);
         key_w
     };
     let key_w = if key == 'T' {
         boxed(c, if pad { "LB / RB" } else { "Q / E" })
     } else if pad {
         let cx = right - r;
-        c.ring(cx, mid, r - geo.s(1.0), geo.s(2.2), WHITE);
+        c.disc(cx, mid, r, CHIP_BG);
+        c.ring(cx, mid, r - geo.s(1.0), geo.s(1.6), CHIP_BORDER);
         let k = key.to_string();
-        let kf = (HEAD_FACE, geo.px(22.0), 400);
+        let kf = (HEAD_FACE, geo.px(17.0), 700);
         let kw = c.width(&k, kf);
-        c.text(cx - kw / 2.0, mid, &k, kf, WHITE);
+        c.text(cx - kw / 2.0, mid, &k, kf, CYAN_SOFT);
         2.0 * r
     } else {
         boxed(
@@ -1579,14 +2079,14 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
             },
         )
     };
-    let font = (HEAD_FACE, px, 400);
+    let font = (HEAD_FACE, px, 600);
     let ww = c.width(word, font);
     let x = right - key_w - gap - ww;
-    c.text(x, mid, word, font, WHITE);
+    c.text(x, mid, word, font, MUTED);
     x
 }
 
-/// The picture of `v` for an output `w` x `h`.
+/// The picture of `v` for an output `w` x `h` in Obsidian Dark Glass + Electric Cyan.
 fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
@@ -1594,14 +2094,15 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let mut c = Canvas::new(w, h, v.chinese)?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
-    // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
+
+    // Obsidian translucent backdrop (preserves configurable transparency `v.see`).
     {
         let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
         let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
         let px = c.px();
         for y in 0..h as usize {
             let t = y as f32 / fh;
-            let (l, r) = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
+            let (l, r) = (mix_rgb(BG_TL, BG_BL, t), mix_rgb(BG_TR, BG_BR, t));
             for x in 0..w as usize {
                 let col = mix_rgb(l, r, x as f32 / fw);
                 let i = (y * w as usize + x) * 4;
@@ -1609,111 +2110,111 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             }
         }
     }
-    let line_t = geo.s(1.5).max(1.0);
-    let tab_font = (TITLE_FACE, geo.px(27.0), 400);
-    let heading_font = (HEAD_FACE, geo.px(35.0), 400);
-    let label_font = (BODY_FACE, geo.px(24.0), 400);
-    let help_font = (BODY_FACE, geo.px(25.0), 400);
-    let help_strong = (BODY_FACE, geo.px(25.0), 600);
 
-    // The title and the tabs.
-    c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
-    // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
-    // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
-    // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
-    // is in sight. The keys that turn the tabs at both ends.
-    let (ty0, ty1) = (geo.y(77.0), geo.y(112.0));
-    let tmid = (ty0 + ty1) / 2.0;
-    let (key_l, key_r) = if v.pad { ("LB", "RB") } else { ("Q", "E") };
-    let (room0, room1) = (geo.x(76.0), geo.x(985.0));
-    let (pad_x, gap, slant, fade) = (geo.s(15.0), geo.s(6.0), geo.s(6.0), geo.s(56.0));
-    let widths: Vec<f32> = v.tabs.iter().map(|n| c.width(n, tab_font) + 2.0 * pad_x).collect();
-    let mut starts = Vec::with_capacity(widths.len());
-    let mut x = 0.0;
-    for wd in &widths {
-        starts.push(x);
-        x += wd + gap;
+    let line_t = geo.s(1.3).max(1.0);
+    let radius_panel = geo.s(14.0);
+    let radius_card = geo.s(10.0);
+    let title_font = (TITLE_FACE, geo.px(25.0), 700);
+    let page_title_font = (TITLE_FACE, geo.px(28.0), 700);
+    let group_font = (HEAD_FACE, geo.px(14.0), 700);
+    let tab_font = (HEAD_FACE, geo.px(19.0), 600);
+    let heading_font = (HEAD_FACE, geo.px(16.0), 700);
+    let label_font = (BODY_FACE, geo.px(20.0), 600);
+    let value_font = (BODY_FACE, geo.px(19.0), 400);
+    let help_title_font = (HEAD_FACE, geo.px(24.0), 700);
+    let help_font = (BODY_FACE, geo.px(20.0), 400);
+    let help_strong = (BODY_FACE, geo.px(20.0), 600);
+
+    // 1. Left Sidebar (x: 36..296, y: 36..960)
+    let (sb_x0, sb_y0, sb_x1, sb_y1) = (geo.x(36.0), geo.y(36.0), geo.x(296.0), geo.y(960.0));
+    c.rounded_rect(sb_x0, sb_y0, sb_x1, sb_y1, radius_panel, PANEL_BG, 0.96, true);
+    c.rounded_outline(sb_x0, sb_y0, sb_x1, sb_y1, radius_panel, line_t, PANEL_BORDER, 1.0);
+
+    // Brand header + optional HDR10 badge
+    c.rounded_rect(geo.x(54.0), geo.y(60.0), geo.x(59.0), geo.y(86.0), geo.s(2.5), CYAN, 1.0, true);
+    let title_fit = c.fitted(&v.title, title_font, geo.s(if v.hdr_active { 150.0 } else { 215.0 }));
+    c.text(geo.x(68.0), geo.y(73.0), &title_fit, title_font, PURE_WHITE);
+    if v.hdr_active {
+        let bf = (HEAD_FACE, geo.px(13.0), 700);
+        let (bx0, by0, bx1, by1) = (geo.x(222.0), geo.y(61.0), geo.x(278.0), geo.y(85.0));
+        c.rounded_rect(bx0, by0, bx1, by1, geo.s(6.0), CYAN_DARK, 1.0, true);
+        c.rounded_outline(bx0, by0, bx1, by1, geo.s(6.0), line_t, CYAN, 0.8);
+        let tw = c.width("HDR10", bf);
+        c.text(bx0 + (bx1 - bx0 - tw) / 2.0, (by0 + by1) / 2.0, "HDR10", bf, CYAN_SOFT);
     }
-    let row_len = x - gap;
-    let room = room1 - room0;
-    let shown_end = starts[v.tab] + widths[v.tab] + if v.tab + 1 < widths.len() { fade } else { 0.0 };
-    let shift = (shown_end - room).max(0.0).min((row_len - room).max(0.0));
-    // The strip's ground before the tabs: what hidden parts and the fade go back to.
-    let (sx0, sx1) = (0u32, ((room1 + slant * 2.0 + geo.s(400.0)) as u32).min(w));
-    let (sy0, sy1) = ((ty0.floor() as u32).saturating_sub(1), (ty1.ceil() as u32 + 1).min(h));
-    let ground: Vec<[u8; 4]> = {
-        let bits = c.px();
-        (sy0..sy1)
-            .flat_map(|y| (sx0..sx1).map(move |x| (x, y)))
-            .map(|(x, y)| {
-                let i = ((y * w + x) * 4) as usize;
-                [bits[i], bits[i + 1], bits[i + 2], bits[i + 3]]
-            })
-            .collect()
+    c.rect(geo.x(52.0), geo.y(106.0), geo.x(280.0), geo.y(106.0) + line_t, PANEL_BORDER, 0.9, true);
+
+    // Grouped vertical tabs
+    let mut sy = 122.0_f32;
+    let mut last_group = String::new();
+    let sidebar_tabs: Vec<(String, String)> = if v.tab_groups.len() == v.tabs.len() {
+        v.tab_groups.clone()
+    } else {
+        v.tabs.iter().map(|n| (String::new(), n.clone())).collect()
     };
-    for (i, name) in v.tabs.iter().enumerate() {
-        let x0 = room0 + starts[i] - shift;
-        let x1 = x0 + widths[i];
-        if x1 <= room0 - slant || x0 >= room1 + slant {
-            continue;
+    for (i, (grp, name)) in sidebar_tabs.iter().enumerate() {
+        if !grp.is_empty() && *grp != last_group {
+            if !last_group.is_empty() {
+                sy += 12.0;
+            }
+            if sy + 24.0 < 905.0 {
+                c.text(geo.x(56.0), geo.y(sy + 10.0), grp, group_font, DIM);
+            }
+            sy += 26.0;
+            last_group = grp.clone();
         }
         let active = i == v.tab;
-        let (hh, s) = (ty1 - ty0, slant);
-        // Both sides lean as "/": the bottom further left than the top.
-        c.shape((x0 - s, ty0, x1 + s, ty1), WHITE, if active { 1.0 } else { 0.16 }, !active, |px, py| {
-            let off = s * ((py - ty0) / hh - 0.5);
-            (x0 - off - px).max(px - (x1 - off)).max(ty0 - py).max(py - ty1)
-        });
-        let tw = c.width(name, tab_font);
-        c.text(x0 + (widths[i] - tw) / 2.0, tmid, name, tab_font, if active { INK } else { WHITE });
-    }
-    // Past the ends: the ground again; just inside an end with more hidden past it, a fade to it.
-    let (hidden_l, hidden_r) = (shift > 0.5, row_len - shift > room + 0.5);
-    {
-        let out = c.px();
-        for y in sy0..sy1 {
-            for x in sx0..sx1 {
-                let fx = x as f32 + 0.5;
-                let back = if fx < room0 || fx > room1 {
-                    1.0
-                } else if hidden_r && fx > room1 - fade {
-                    (fx - (room1 - fade)) / fade
-                } else if hidden_l && fx < room0 + fade {
-                    ((room0 + fade) - fx) / fade
-                } else {
-                    0.0
-                };
-                if back > 0.0 {
-                    let g = ground[((y - sy0) * (sx1 - sx0) + (x - sx0)) as usize];
-                    let (i, k) = (((y * w + x) * 4) as usize, back.min(1.0));
-                    for b in 0..3 {
-                        out[i + b] = (f32::from(out[i + b]) * (1.0 - k) + f32::from(g[b]) * k).round() as u8;
-                    }
-                    // GDI's letters leave the alpha at 0: the ground's is kept.
-                    out[i + 3] = g[3].max(out[i + 3]);
-                }
+        let (tx0, tx1) = (geo.x(48.0), geo.x(284.0));
+        let (ty0, ty1) = (geo.y(sy), geo.y(sy + 38.0));
+        if sy + 38.0 <= 905.0 {
+            if active {
+                c.rounded_rect(tx0, ty0, tx1, ty1, geo.s(8.0), CYAN_DARK, 1.0, true);
+                c.rounded_outline(tx0, ty0, tx1, ty1, geo.s(8.0), line_t, CYAN, 0.7);
+                c.rounded_rect(tx0 + geo.s(4.0), ty0 + geo.s(7.0), tx0 + geo.s(8.0), ty1 - geo.s(7.0), geo.s(2.0), CYAN, 1.0, true);
             }
+            let shown = c.fitted(name, tab_font, geo.s(202.0));
+            c.text(geo.x(64.0), (ty0 + ty1) / 2.0, &shown, tab_font, if active { PURE_WHITE } else { MUTED });
         }
-    }
-    let right_key = (room0 + row_len.min(room) + geo.s(35.0)).min(room1 + geo.s(35.0));
-    for (kname, kx) in [(key_l, geo.x(48.0)), (key_r, right_key)] {
-        let kf = (HEAD_FACE, geo.px(19.0), 700);
-        let kw = c.width(kname, kf);
-        let (bw, bh) = ((kw + geo.s(12.0)).max(geo.s(30.0)), geo.s(22.0));
-        c.rect(kx - bw / 2.0, tmid - bh / 2.0, kx + bw / 2.0, tmid + bh / 2.0, WHITE, 1.0, true);
-        c.text(kx - kw / 2.0, tmid, kname, kf, INK);
+        sy += 42.0;
     }
 
-    // The list: rows always 68 high (the list scrolls), a heading 68 high with 30 before it.
-    let (top, bottom): (f32, f32) = (171.0, 850.0);
+    // Sidebar tab-switch keycap hint at bottom
+    {
+        let hint_mid = geo.y(930.0);
+        let kf = (HEAD_FACE, geo.px(14.0), 700);
+        let keys = if v.pad { "LB / RB" } else { "Q / E" };
+        let kw = c.width(keys, kf);
+        let bw = kw + geo.s(18.0);
+        let (kx0, ky0, kx1, ky1) = (geo.x(54.0), hint_mid - geo.s(13.0), geo.x(54.0) + bw, hint_mid + geo.s(13.0));
+        c.rounded_rect(kx0, ky0, kx1, ky1, geo.s(5.0), CHIP_BG, 1.0, true);
+        c.rounded_outline(kx0, ky0, kx1, ky1, geo.s(5.0), line_t, CHIP_BORDER, 1.0);
+        c.text(kx0 + geo.s(9.0), hint_mid, keys, kf, CYAN_SOFT);
+        let word = c.fitted(&v.words.buttons[2].0, (BODY_FACE, geo.px(16.0), 600), geo.x(278.0) - kx1 - geo.s(10.0));
+        c.text(kx1 + geo.s(10.0), hint_mid, &word, (BODY_FACE, geo.px(16.0), 600), DIM);
+    }
+
+    // 2. Center Header & Setting Cards (x: 320..1262, y: 36..960)
+    let (cx0, cx1) = (geo.x(320.0), geo.x(1262.0));
+    let active_tab_name = v.tabs.get(v.tab).map(String::as_str).unwrap_or("");
+    let tab_title = c.fitted(active_tab_name, page_title_font, geo.s(720.0));
+    c.text(cx0 + geo.s(6.0), geo.y(64.0), &tab_title, page_title_font, PURE_WHITE);
+    c.rect(cx0, geo.y(96.0), cx1, geo.y(96.0) + line_t, PANEL_BORDER, 0.9, true);
+
+    let (top, bottom): (f32, f32) = (112.0, 956.0);
     let mut ys: Vec<(f32, f32)> = Vec::with_capacity(v.lines.len());
     let mut y = top;
     for (i, l) in v.lines.iter().enumerate() {
-        if matches!(l, Line::Heading(_)) && i > 0 {
-            y += 30.0;
-        }
-        ys.push((y, y + 68.0));
-        y += 68.0;
+        let h_item = match l {
+            Line::Heading(_) => {
+                if i > 0 {
+                    y += 14.0;
+                }
+                38.0
+            }
+            Line::Row { .. } => 56.0,
+        };
+        ys.push((y, y + h_item));
+        y += h_item;
     }
     let content_end = y;
     let mut scroll: f32 = 0.0;
@@ -1728,8 +2229,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
     scroll = scroll.clamp(0.0, (content_end - bottom).max(0.0));
-    let (lx0, lx1): (f32, f32) = (33.0, 970.0);
-    let arrow_right = 925.0;
+
     let yes_no = (t("menu.choice.on"), t("menu.choice.off"));
     let mut counter = (0, 0);
     for (i, (l, &(y0, y1))) in v.lines.iter().zip(&ys).enumerate() {
@@ -1743,86 +2243,148 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         if y0 < top - 0.5 || y1 > bottom + 0.5 {
             continue;
         }
-        // A heading is not left at the foot without its first row.
         if matches!(l, Line::Heading(_)) && ys.get(i + 1).is_some_and(|&(_, next)| next - scroll > bottom + 0.5) {
             continue;
         }
         let mid = geo.y((y0 + y1) / 2.0);
         match l {
-            Line::Heading(title) => c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, WHITE),
-            Line::Row { label, value, values, control, dim, pending } => {
+            Line::Heading(title) => {
+                c.text(cx0 + geo.s(6.0), mid + geo.s(2.0), title, heading_font, CYAN_SOFT);
+            }
+            Line::Row { label, value, secondary, values, control, dim, pending } => {
                 let picked = i == v.picked;
-                let ink = if picked { INK } else if *dim { DIM } else { WHITE };
+                let (cy0, cy1) = (geo.y(y0 + 3.0), geo.y(y1 - 3.0));
                 if picked {
-                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
+                    c.rounded_rect(cx0, cy0, cx1 - geo.s(12.0), cy1, radius_card, CARD_PICKED, 1.0, true);
+                    c.rounded_outline(cx0, cy0, cx1 - geo.s(12.0), cy1, radius_card, geo.s(1.5).max(1.0), CYAN, 0.85);
+                    c.rounded_rect(
+                        cx0 + geo.s(5.0),
+                        cy0 + geo.s(10.0),
+                        cx0 + geo.s(9.0),
+                        cy1 - geo.s(10.0),
+                        geo.s(2.0),
+                        CYAN,
+                        1.0,
+                        true,
+                    );
                 } else {
-                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.18, false);
+                    c.rounded_rect(cx0, cy0, cx1 - geo.s(12.0), cy1, radius_card, CARD_BG, 0.92, true);
+                    c.rounded_outline(cx0, cy0, cx1 - geo.s(12.0), cy1, radius_card, line_t, CARD_BORDER, 0.9);
                 }
                 if *pending {
-                    c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), PINK);
+                    c.disc(cx0 + geo.s(19.0), mid, geo.s(3.5), AMBER);
                 }
-                let label = c.fitted(label, label_font, geo.s(520.0));
-                c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
-                let label_end = geo.x(lx0 + 16.0) + c.width(&label, label_font);
-                draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
+                let max_label_w = match control {
+                    Control::Keypair { .. } => geo.s(410.0),
+                    Control::Search { .. } => geo.s(430.0),
+                    _ => geo.s(470.0),
+                };
+                let label_txt = c.fitted(label, label_font, max_label_w);
+                let ink = if picked { PURE_WHITE } else if *dim { DIM } else { WHITE };
+                c.text(cx0 + geo.s(30.0), mid, &label_txt, label_font, ink);
+                let label_end = cx0 + geo.s(30.0) + c.width(&label_txt, label_font);
+                draw_control(
+                    &mut c,
+                    geo,
+                    *control,
+                    value,
+                    secondary,
+                    values,
+                    mid,
+                    cx1 - geo.s(30.0),
+                    picked,
+                    *dim,
+                    value_font,
+                    label_end,
+                    yes_no,
+                );
             }
         }
     }
-    // Where the row picked is in the list, under it at the left: "17 / 24".
+
+    // Counter pill at top-right of center header ("2 / 24")
     if counter.0 > 0 {
-        let (cf, cy) = ((BODY_FACE, geo.px(23.0), 400), geo.y(879.0));
-        let here = counter.0.to_string();
-        let rest = format!("  /  {}", counter.1);
-        c.text(geo.x(lx0), cy, &here, cf, WHITE);
-        let hw = c.width(&here, cf);
-        c.text(geo.x(lx0) + hw, cy, &rest, cf, DIM);
+        let cf = (BODY_FACE, geo.px(18.0), 600);
+        let txt = format!("{} / {}", counter.0, counter.1);
+        let tw = c.width(&txt, cf);
+        let (px0, py0, px1, py1) = (cx1 - tw - geo.s(26.0), geo.y(48.0), cx1, geo.y(78.0));
+        c.rounded_rect(px0, py0, px1, py1, geo.s(7.0), CHIP_BG, 1.0, true);
+        c.rounded_outline(px0, py0, px1, py1, geo.s(7.0), line_t, CHIP_BORDER, 1.0);
+        c.text(px0 + geo.s(13.0), (py0 + py1) / 2.0, &txt, cf, MUTED);
     }
-    // More above or below: a thin light bar at the list's right, as long as the part shown.
+
+    // Scrollbar
     let total = content_end - top;
     if total > bottom - top + 0.5 {
-        let (bx0, bx1) = (geo.x(978.0), geo.x(985.0));
+        let (bx0, bx1) = (geo.x(1258.0), geo.x(1263.0));
         let shown = (bottom - top) / total;
         let t0 = top + (bottom - top) * (scroll / total);
         let t1 = (t0 + (bottom - top) * shown).min(bottom);
-        c.rect(bx0, geo.y(t0), bx1, geo.y(t1), WHITE, 0.3, true);
+        c.rounded_rect(bx0, geo.y(top), bx1, geo.y(bottom), geo.s(2.5), CARD_BG, 0.7, true);
+        c.rounded_rect(bx0, geo.y(t0), bx1, geo.y(t1), geo.s(2.5), CYAN, 0.75, true);
     }
 
-    // The help on the right: the title level with the first heading, a pink line under it,
-    // then the text 39 a line.
-    let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
-    let mut hy = top;
-    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
-    c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, PINK, 0.9, true);
-    hy += 109.0;
-    let step = 39.0;
+    // 3. Right Inspector Card (x: 1292..1884, y: 36..960)
+    let (ix0, iy0, ix1, iy1) = (geo.x(1292.0), geo.y(36.0), geo.x(1884.0), geo.y(960.0));
+    c.rounded_rect(ix0, iy0, ix1, iy1, radius_panel, PANEL_BG, 0.96, true);
+    c.rounded_outline(ix0, iy0, ix1, iy1, radius_panel, line_t, PANEL_BORDER, 1.0);
+
+    let (hx0, hx1): (f32, f32) = (1324.0, 1852.0);
+    let mut hy = 66.0_f32;
+    for l in c.wrap(&v.help_title, help_title_font, geo.s(hx1 - hx0)) {
+        if hy > 140.0 {
+            break;
+        }
+        c.text(geo.x(hx0), geo.y(hy), &l, help_title_font, PURE_WHITE);
+        hy += 30.0;
+    }
+    hy += 8.0;
+    c.gradient(geo.x(hx0), geo.y(hy), geo.x(hx1), geo.y(hy) + geo.s(2.0).max(1.0), CYAN, PANEL_BORDER);
+    hy += 34.0;
+    let step = 30.0;
     for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0)) {
-        c.text(geo.x(hx0), geo.y(hy), &l, help_font, WHITE);
+        if hy > 860.0 {
+            break;
+        }
+        c.text(geo.x(hx0), geo.y(hy), &l, help_font, MUTED);
         hy += step;
     }
     if v.options.len() > 1 {
-        hy += 18.0;
-        c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, WHITE);
-        hy += 40.0;
+        hy += 16.0;
+        c.text(geo.x(hx0), geo.y(hy), &v.words.options, heading_font, CYAN_SOFT);
+        hy += 32.0;
         for (n, (o, current)) in v.options.iter().enumerate() {
-            if hy > 960.0 {
+            if hy > 880.0 {
                 break;
             }
+            let (ox0, oy0, ox1, oy1) = (geo.x(hx0), geo.y(hy - 18.0), geo.x(hx1), geo.y(hy + 18.0));
             if v.choosing == Some(n) {
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), WHITE, 0.25, true);
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), PINK, 0.9, true);
+                c.rounded_rect(ox0, oy0, ox1, oy1, geo.s(7.0), CYAN_DARK, 1.0, true);
+                c.rounded_outline(ox0, oy0, ox1, oy1, geo.s(7.0), line_t, CYAN, 0.9);
+            } else if *current {
+                c.rounded_rect(ox0, oy0, ox1, oy1, geo.s(7.0), CHIP_BG, 0.95, true);
             }
-            c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { IVORY } else { WHITE });
-            hy += 38.0;
+            if *current {
+                c.disc(geo.x(hx0 + 16.0), geo.y(hy), geo.s(4.0), CYAN);
+            }
+            let opt_fit = c.fitted(o, if *current { help_strong } else { help_font }, geo.s(hx1 - hx0 - 44.0));
+            c.text(
+                geo.x(hx0 + 32.0),
+                geo.y(hy),
+                &opt_fit,
+                if *current { help_strong } else { help_font },
+                if *current || v.choosing == Some(n) { PURE_WHITE } else { MUTED },
+            );
+            hy += 40.0;
         }
     }
     if !v.notes.is_empty() {
         hy += 18.0;
         for note in &v.notes {
-            // A line after a tab: plain help under the pink warning, in white.
             let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-            for (part, ink, f) in [(warn, PINK, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
+            for (part, ink, f) in [(warn, AMBER, (BODY_FACE, geo.px(19.0), 600)), (plain, WHITE, help_font)] {
                 for l in c.wrap(part, f, geo.s(hx1 - hx0)) {
-                    if hy > 990.0 {
+                    if hy > 930.0 {
                         break;
                     }
                     c.text(geo.x(hx0), geo.y(hy), &l, f, ink);
@@ -1832,42 +2394,48 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
 
-    // The foot: what the menu says, and the buttons.
-    let foot_mid = geo.y(1036.0);
-    let foot_px = geo.px(30.0);
+    // 4. Footer Bar (y: 980..1058)
+    c.rect(geo.x(36.0), geo.y(978.0), geo.x(1884.0), geo.y(978.0) + line_t, PANEL_BORDER, 0.9, true);
+    let foot_mid = geo.y(1022.0);
+    let foot_px = geo.px(21.0);
     let mut right = geo.x(1884.0);
     for (word, key) in v.words.buttons.iter().rev() {
         right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px);
-        right -= geo.s(36.0);
+        right -= geo.s(26.0);
     }
     if let Some(note) = &v.foot_note {
-        let f = (BODY_FACE, geo.px(24.0), 400);
-        let beside = right - geo.x(33.0);
-        let (mid, room) = if c.width(note, f) <= beside { (foot_mid, beside) } else { (geo.y(990.0), geo.s(1851.0)) };
-        let note = c.fitted(note, f, room);
-        c.text(geo.x(33.0), mid, &note, f, PINK);
+        let f = (BODY_FACE, geo.px(20.0), 600);
+        let beside = (right - geo.x(48.0)).max(geo.s(200.0));
+        let note = c.fitted(note, f, beside);
+        c.text(geo.x(36.0), foot_mid, &note, f, if v.capturing { CYAN_SOFT } else { AMBER });
     }
 
-    // Reset the tab? Over all of it.
+    // 5. Modal Reset Dialog (`v.ask_reset`)
     if v.ask_reset {
-        c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
-        let big = (HEAD_FACE, geo.px(80.0), 400);
-        let mut yy = 448.0;
-        for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
-            c.text(geo.x(480.0), geo.y(yy), &l, big, WHITE);
-            yy += 86.0;
+        c.rect(0.0, 0.0, w as f32, h as f32, (0x04, 0x07, 0x0D), 0.86, true);
+        let (mx0, my0, mx1, my1) = (geo.x(540.0), geo.y(330.0), geo.x(1380.0), geo.y(720.0));
+        c.rounded_rect(mx0, my0, mx1, my1, geo.s(16.0), PANEL_BG, 1.0, true);
+        c.rounded_outline(mx0, my0, mx1, my1, geo.s(16.0), geo.s(1.6).max(1.0), CYAN, 0.75);
+        c.rounded_rect(geo.x(584.0), geo.y(378.0), geo.x(590.0), geo.y(430.0), geo.s(3.0), AMBER, 1.0, true);
+
+        let big = (HEAD_FACE, geo.px(42.0), 700);
+        let mut yy = 402.0;
+        for l in c.wrap(&v.words.reset_title, big, geo.s(710.0)) {
+            c.text(geo.x(606.0), geo.y(yy), &l, big, PURE_WHITE);
+            yy += 52.0;
         }
-        let ly = yy - 86.0 + 53.0;
-        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), PINK, mix_rgb(PINK, (0x72, 0x3A, 0x60), 0.8));
-        let mut ty = ly + 45.0;
-        for l in c.wrap(&v.words.reset_text, help_font, geo.s(620.0)) {
-            c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
-            ty += 39.0;
+        let ly = yy + 10.0;
+        c.gradient(geo.x(584.0), geo.y(ly), geo.x(1336.0), geo.y(ly) + geo.s(2.0).max(1.0), CYAN, PANEL_BORDER);
+        let mut ty = ly + 38.0;
+        for l in c.wrap(&v.words.reset_text, help_font, geo.s(740.0)) {
+            c.text(geo.x(584.0), geo.y(ty), &l, help_font, MUTED);
+            ty += 34.0;
         }
-        let mut right = geo.x(1884.0);
-        right = foot_button(&mut c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
-        right -= geo.s(36.0);
-        foot_button(&mut c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
+        let btn_mid = geo.y(668.0);
+        let mut right = geo.x(1336.0);
+        right = foot_button(&mut c, geo, right, btn_mid, &v.words.no, 'B', v.pad, foot_px);
+        right -= geo.s(28.0);
+        foot_button(&mut c, geo, right, btn_mid, &v.words.yes, 'A', v.pad, foot_px);
     }
     Some((w, h, c.finish()))
 }
@@ -1938,37 +2506,90 @@ mod tests {
         );
     }
 
+    #[test]
+    fn search_folds_accents_and_case() {
+        assert_eq!(fold_search("Veículo Ação ÇÜ"), "veiculo acao cu");
+        assert_eq!(fold_search("LMB"), "lmb");
+    }
+
+    #[test]
+    fn keybind_search_filters_by_action_and_bound_key() {
+        let unfiltered = rows(&keybinds_tab(""));
+        let all_count = unfiltered.iter().filter(|i| matches!(i, Item::Keybind(_))).count();
+        assert!(all_count > 10, "expected named keybinds in default table");
+
+        let by_action = rows(&keybinds_tab("grapple"));
+        assert!(matches!(by_action.first(), Some(Item::KeybindSearch)));
+        assert!(
+            !by_action.contains(&Item::KeybindResetAll),
+            "filtered view keeps reset row out of the way"
+        );
+        let filtered_count = by_action.iter().filter(|i| matches!(i, Item::Keybind(_))).count();
+        assert!(filtered_count > 0 && filtered_count < all_count);
+
+        let by_mouse = rows(&keybinds_tab("lmb"));
+        assert!(
+            by_mouse.iter().any(|i| matches!(i, Item::Keybind(_))),
+            "searching by displayed key name (e.g. LMB) should match bound actions"
+        );
+    }
+
     fn sample(ask_reset: bool) -> View {
-        let row = |label: &str, control| Line::Row {
+        let row = |label: &str, value: &str, secondary: &str, control| Line::Row {
             label: label.into(),
-            value: "b".into(),
+            value: value.into(),
+            secondary: secondary.into(),
             values: vec!["a".into(), "b".into()],
             control,
             dim: false,
             pending: true,
         };
+        let tabs: Vec<String> = (0..7).map(|i| format!("TAB NUMBER {i}")).collect();
+        let tab_groups = tabs
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let g = match i {
+                    0..=1 => "SYSTEM",
+                    2..=3 => "INPUT",
+                    _ => "GRAPHICS",
+                };
+                (g.into(), n.clone())
+            })
+            .collect();
         View {
             chinese: false,
-            title: "LARP SETTINGS".into(),
-            tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
+            title: "LARP".into(),
+            tab_groups,
+            tabs,
             tab: 5,
-            lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))],
-            picked: 1,
-            help_title: "T".into(),
-            help_text: "some help text that wraps".into(),
-            options: vec![("a".into(), true), ("b".into(), false)],
+            lines: vec![
+                Line::Heading("SECTION".into()),
+                row("Search Action", "melee|", "2", Control::Search { active: true }),
+                row("Upscaler Quality", "b", "", Control::Choice),
+                row("Keyboard Driving", "b", "", Control::Switch(true)),
+                row("Melee Attack", "LMB", "Unbound", Control::Keypair { active_slot: 0, capturing: None }),
+                row("Melee Grapple", "R", "Press a key...", Control::Keypair { active_slot: 1, capturing: Some(1) }),
+                row("Export Settings", "Export", "", Control::Action),
+            ],
+            picked: 4,
+            help_title: "MELEE ATTACK".into(),
+            help_text: "Bind keys or mouse buttons for this action. Changes apply immediately and save to keymappings.xml.".into(),
+            options: vec![("Primary Slot: LMB (Default: LMB)".into(), true), ("Secondary Slot: Unbound".into(), false)],
             choosing: None,
-            notes: vec!["note\tplain".into()],
-            foot_note: Some("pending".into()),
+            notes: vec!["Left/Right switches slot • Enter remaps • X clears".into()],
+            foot_note: Some("Press any key or mouse button... (Esc cancels)".into()),
             pad: false,
             ask_reset,
             see: 20,
             text: 1.0,
+            hdr_active: true,
+            capturing: true,
             words: Words {
-                options: "Options".into(),
+                options: "SLOTS".into(),
                 buttons: [('Y', "RESET ALL"), ('X', "RESET"), ('T', "TAB"), ('A', "SELECT"), ('B', "BACK")].map(|(k, w)| (w.to_owned(), k)),
-                reset_title: "RESET?".into(),
-                reset_text: "text".into(),
+                reset_title: "RESET TAB TO DEFAULTS?".into(),
+                reset_text: "Every setting on this tab will return to its default value.".into(),
                 yes: "YES".into(),
                 no: "NO".into(),
             },
@@ -1987,7 +2608,7 @@ mod tests {
         assert!(px.iter().any(|p| p[3] == 204));
     }
 
-    /// A picture of the look in `LARP_MENU_SHOT` (a .ppm file), to compare with Darner's.
+    /// A picture of the look in `LARP_MENU_SHOT` (a .ppm file).
     #[test]
     #[ignore = "writes a picture; run with LARP_MENU_SHOT"]
     fn look_picture() {

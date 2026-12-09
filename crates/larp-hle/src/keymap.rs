@@ -314,7 +314,7 @@ pub struct Binding {
 }
 
 impl Binding {
-    fn differs(&self) -> bool {
+    pub(crate) fn differs(&self) -> bool {
         self.keys != self.defaults
     }
 }
@@ -636,6 +636,12 @@ pub(crate) fn route_param(key: u32, on: &[u32], prompts: &[(u32, u64)]) -> u32 {
     route_param_with(key, on, prompts, crate::input_state::player_bits())
 }
 
+/// The input context on while the title's script wheel (the character wheel
+/// `Alt` opens, on foot and in a vehicle) is shown: the one of the actions
+/// `INPUT_SHOW_SWITCH_CHARACTER`, `INPUT_SWITCH_CHARACTER` and `INPUT_SCRIPT_R*`
+/// (seen in the log: `?(0x4c3e62d7)` on beside `OnFoot` / `InVehicle`).
+const SCRIPT_WHEEL_CONTEXT: u32 = 0x4c3e_62d7;
+
 static STATE_ROUTE_LINES: AtomicU32 = AtomicU32::new(0);
 const STATE_ROUTE_LINES_MAX: u32 = 40;
 
@@ -648,13 +654,29 @@ const STATE_ROUTE_LINES_MAX: u32 = 40;
 /// holds with the contexts `on`, else the key.
 pub(crate) fn route_param_with(key: u32, on: &[u32], prompts: &[(u32, u64)], bits: u32) -> u32 {
     let aliases = aliases_of_key(key);
-    if let Some((alias, r)) = aliases.iter().find(|(_, r)| r.holds_state(on, bits)) {
+    // The title's script wheel (the character wheel `Alt` opens) is on: its
+    // "Confirm" is the right button as `INPUT_SCRIPT_RRIGHT`, which is not on
+    // a state route's exclusive alias. In the car the state routes (aim armed,
+    // lock on unarmed) would take the press first, so they stand down while
+    // the wheel is on and the button goes as itself, as it does on foot.
+    let script_wheel = on.contains(&SCRIPT_WHEEL_CONTEXT);
+    if script_wheel
+        && aliases.iter().any(|(_, r)| r.state.is_some())
+        && STATE_ROUTE_LINES.fetch_add(1, Ordering::Relaxed) < STATE_ROUTE_LINES_MAX
+    {
+        tracing::info!(
+            "route by state: key={} stands down, the script wheel ({SCRIPT_WHEEL_CONTEXT:#x}) is on",
+            key_name(key)
+        );
+    }
+    if let Some((alias, r)) = aliases.iter().find(|(_, r)| !script_wheel && r.holds_state(on, bits)) {
         if STATE_ROUTE_LINES.fetch_add(1, Ordering::Relaxed) < STATE_ROUTE_LINES_MAX {
             tracing::info!(
-                "route by state: key={} -> {alias:#x} ({}; state {})",
+                "route by state: key={} -> {alias:#x} ({}; state {}; contexts on {:08x?})",
                 key_name(key),
                 r.text(),
-                crate::input_state::bits_text(bits)
+                crate::input_state::bits_text(bits),
+                on
             );
         }
         return *alias;
@@ -1653,6 +1675,106 @@ pub(crate) fn ids() -> HashSet<String> {
     table().bindings.iter().map(|b| b.id.clone()).collect()
 }
 
+/// Converts a Windows virtual key or rebind mouse code (`0x01..0x06`,
+/// `0xFE`/`0xFF` for wheel) to an engine key source parameter (`KEY_*` or
+/// `MOUSE_*`). Returns `None` for Esc (`0x1B`) and F10 (`0x79`).
+pub fn vk_to_key(vk: u8) -> Option<u32> {
+    match vk {
+        0x01 => Some(MOUSE_FIRST),
+        0x02 => Some(MOUSE_FIRST + 1),
+        0x04 => Some(MOUSE_FIRST + 2),
+        0x05 => Some(MOUSE_FIRST + 3),
+        0x06 => Some(MOUSE_FIRST + 4),
+        0xFE => Some(MOUSE_FIRST + 8),
+        0xFF => Some(MOUSE_FIRST + 9),
+        0x1B | 0x79 => None,
+        0x10 => Some(0xA0),
+        0x11 => Some(0xA2),
+        0x12 => Some(0xA4),
+        other => {
+            let p = u32::from(other);
+            (p < 0x100 && p != KEY_ESC_GAME && !is_alias(p) && inputnames::first_name(p).is_some()).then_some(p)
+        }
+    }
+}
+
+/// Short human-friendly label for an engine key parameter (`LMB`, `Space`, `W`).
+pub fn pretty_key(param: u32) -> String {
+    match param {
+        0x1000 => "LMB".to_owned(),
+        0x1001 => "RMB".to_owned(),
+        0x1002 => "MMB".to_owned(),
+        0x1003 => "Mouse 4".to_owned(),
+        0x1004 => "Mouse 5".to_owned(),
+        0x1005 => "Mouse 6".to_owned(),
+        0x1006 => "Mouse 7".to_owned(),
+        0x1007 => "Mouse 8".to_owned(),
+        0x1008 => "Wheel Up".to_owned(),
+        0x1009 => "Wheel Dn".to_owned(),
+        0x08 => "Back".to_owned(),
+        0x09 => "Tab".to_owned(),
+        0x0D => "Enter".to_owned(),
+        0x13 => "Pause".to_owned(),
+        0x14 => "Caps".to_owned(),
+        0x1B => "Esc".to_owned(),
+        0x20 => "Space".to_owned(),
+        0x21 => "PgUp".to_owned(),
+        0x22 => "PgDn".to_owned(),
+        0x2D => "Ins".to_owned(),
+        0x2E => "Del".to_owned(),
+        0xA0 => "LShift".to_owned(),
+        0xA1 => "RShift".to_owned(),
+        0xA2 => "LCtrl".to_owned(),
+        0xA3 => "RCtrl".to_owned(),
+        0xA4 => "LAlt".to_owned(),
+        0xA5 => "RAlt".to_owned(),
+        _ => {
+            let raw = key_name(param);
+            let bare = raw.strip_prefix("KEY_").unwrap_or(&raw);
+            if bare.len() == 1 {
+                bare.to_owned()
+            } else {
+                let mut ch = bare.chars();
+                match ch.next() {
+                    Some(first) => format!("{first}{}", ch.as_str().to_ascii_lowercase()),
+                    None => raw,
+                }
+            }
+        }
+    }
+}
+
+/// Human-readable label for a keymap action id (`INPUT_MELEE_ATTACK` -> `Melee Attack`).
+pub fn pretty_action(id: &str) -> String {
+    let (base, dir) = match id.split_once(':') {
+        Some((b, d)) => (b, Some(d)),
+        None => (id, None),
+    };
+    let stem = base.strip_prefix("INPUT_").unwrap_or(base);
+    let words: Vec<String> = stem
+        .split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| match w {
+            "VEH" => "Vehicle".to_owned(),
+            "LR" => "L/R".to_owned(),
+            "UD" => "U/D".to_owned(),
+            "LT" | "RT" | "LB" | "RB" | "HUD" | "SSR" | "GTA" | "FX" | "FPS" => w.to_owned(),
+            other => {
+                let mut ch = other.chars();
+                match ch.next() {
+                    Some(first) => format!("{first}{}", ch.as_str().to_ascii_lowercase()),
+                    None => String::new(),
+                }
+            }
+        })
+        .collect();
+    let label = words.join(" ");
+    match dir {
+        Some(d) => format!("{label} ({})", d.to_ascii_lowercase()),
+        None => label,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1971,6 +2093,11 @@ mod tests {
         assert_eq!(route_param_with(MOUSE_RIGHT, &[ON_FOOT], &[], PLAY | ARMED), MOUSE_RIGHT, "on foot: the button itself");
         assert_eq!(route_param_with(MOUSE_RIGHT, &[ON_FOOT], &[], PLAY), MOUSE_RIGHT);
         assert_eq!(route_param_with(KEY_UP, &car, &[], PLAY | ARMED), KEY_UP);
+        // The script wheel (`Alt`) is on in the car: the button confirms, it goes as itself.
+        let wheel = [IN_VEHICLE, SCRIPT_WHEEL_CONTEXT];
+        assert_eq!(route_param_with(MOUSE_RIGHT, &wheel, &[], PLAY | ARMED), MOUSE_RIGHT);
+        assert_eq!(route_param_with(MOUSE_RIGHT, &wheel, &[], PLAY), MOUSE_RIGHT);
+        assert_eq!(route_param_with(MOUSE_RIGHT, &car, &[], PLAY | ARMED), aim, "wheel off: unchanged");
         // The release goes where the press went (the tests' state: not read, unarmed).
         let memory = RouteMemory::new();
         assert_eq!(memory.param(MOUSE_RIGHT, true, &car, &[]), interact);
@@ -2182,5 +2309,22 @@ mod tests {
             v
         };
         assert_eq!(outside, Vec::<u32>::new(), "contexts of keymap_contexts.tsv outside keymap_context_actions.tsv");
+    }
+
+    #[test]
+    fn vk_and_pretty_helpers_map_mouse_and_keyboard() {
+        assert_eq!(vk_to_key(0x01), Some(0x1000));
+        assert_eq!(vk_to_key(0x02), Some(0x1001));
+        assert_eq!(vk_to_key(0xFE), Some(0x1008));
+        assert_eq!(vk_to_key(0xFF), Some(0x1009));
+        assert_eq!(vk_to_key(0x1B), None);
+        assert_eq!(vk_to_key(0x79), None);
+        assert_eq!(vk_to_key(b'R'), Some(u32::from(b'R')));
+        assert_eq!(pretty_key(0x1000), "LMB");
+        assert_eq!(pretty_key(0x1001), "RMB");
+        assert_eq!(pretty_key(0x20), "Space");
+        assert_eq!(pretty_action("INPUT_MELEE_ATTACK"), "Melee Attack");
+        assert_eq!(pretty_action("INPUT_VEH_EXIT"), "Vehicle Exit");
+        assert_eq!(pretty_action("INPUT_SNIPER_ZOOM:UP"), "Sniper Zoom (up)");
     }
 }

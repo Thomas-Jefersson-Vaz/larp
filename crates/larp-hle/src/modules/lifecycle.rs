@@ -437,16 +437,150 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     }
 }
 
+/// Holds the OS-wide single-instance mutex until the process exits.
+pub struct SingleInstanceGuard(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: a Win32 mutex handle can be closed from any thread when dropped at exit.
+unsafe impl Send for SingleInstanceGuard {}
+// SAFETY: guarded handle is opaque and only closed on Drop.
+unsafe impl Sync for SingleInstanceGuard {}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: handle was created by `CreateMutexW` and owned exclusively by this guard.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn try_acquire_named_mutex(wide_name: &[u16]) -> Result<Option<SingleInstanceGuard>, std::io::Error> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    // SAFETY: `wide_name` is NUL-terminated; initial owner flag is 0 so ownership isn't tied to one thread.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide_name.as_ptr()) };
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `GetLastError` is valid immediately after `CreateMutexW`.
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // SAFETY: we do not own the first instance, so close our duplicate handle immediately.
+        unsafe { CloseHandle(handle) };
+        return Ok(None);
+    }
+    Ok(Some(SingleInstanceGuard(handle)))
+}
+
+fn focus_existing_larp_window() {
+    use windows_sys::Win32::Foundation::{CloseHandle, LPARAM};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, _lparam: LPARAM) -> i32 {
+        // SAFETY: Win32 guarantees `hwnd` is valid during `EnumWindows`.
+        unsafe {
+            if wm::IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut pid: u32 = 0;
+            wm::GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 || pid == std::process::id() {
+                return 1;
+            }
+            let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if proc_handle.is_null() {
+                return 1;
+            }
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len) != 0;
+            CloseHandle(proc_handle);
+            if !ok {
+                return 1;
+            }
+            let exe_path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+            if exe_path.ends_with("\\larp.exe") {
+                if wm::IsIconic(hwnd) != 0 {
+                    wm::ShowWindow(hwnd, wm::SW_RESTORE);
+                }
+                wm::SetForegroundWindow(hwnd);
+                return 0;
+            }
+        }
+        1
+    }
+
+    // SAFETY: `enum_proc` has `extern "system"` ABI matching `WNDENUMPROC`.
+    unsafe {
+        wm::EnumWindows(Some(enum_proc), 0);
+    }
+}
+
+/// Ensures only one live game instance of `larp` runs at a time per user session.
+/// Returns `None` if another instance already owns the mutex (bringing its window to the front).
+/// A relaunch (`relaunched`) keeps trying for 10 s first: the process it replaces
+/// may still be closing while it holds the mutex.
+pub fn acquire_single_instance(relaunched: bool) -> Option<SingleInstanceGuard> {
+    if std::env::var("LARP_ALLOW_MULTI_INSTANCE").as_deref() == Ok("1") {
+        return Some(SingleInstanceGuard(std::ptr::null_mut()));
+    }
+    let name: Vec<u16> = "Local\\LarpSingleGameInstance\0".encode_utf16().collect();
+    if relaunched {
+        for _ in 0..100 {
+            if let Ok(Some(guard)) = try_acquire_named_mutex(&name) {
+                return Some(guard);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    match try_acquire_named_mutex(&name) {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => {
+            focus_existing_larp_window();
+            eprintln!("larp: another instance is already running; refusing to start a second copy.");
+            if std::env::var("LARP_NO_DIALOG").as_deref() != Ok("1") {
+                let title: Vec<u16> = larp_core::i18n::text("lifecycle.already_running.title")
+                    .encode_utf16()
+                    .chain([0])
+                    .collect();
+                let body: Vec<u16> = larp_core::i18n::text("lifecycle.already_running.body")
+                    .encode_utf16()
+                    .chain([0])
+                    .collect();
+                // SAFETY: NUL-terminated UTF-16 strings on desktop thread before any game window exists.
+                unsafe {
+                    wm::MessageBoxW(
+                        std::ptr::null_mut(),
+                        body.as_ptr(),
+                        title.as_ptr(),
+                        wm::MB_OK | wm::MB_ICONINFORMATION | wm::MB_SETFOREGROUND,
+                    );
+                }
+            }
+            None
+        }
+        Err(e) => {
+            tracing::warn!(%e, "single-instance mutex failed; continuing anyway");
+            Some(SingleInstanceGuard(std::ptr::null_mut()))
+        }
+    }
+}
+
 /// In a relaunched `larp`: waits (30 s at most) for the process it
-/// replaces to be gone, so the two never share the title's files.
-pub fn wait_for_previous() {
+/// replaces to be gone, so the two never share the title's files. Returns
+/// whether this process is a relaunch.
+pub fn wait_for_previous() -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
     let Some(handle) = std::env::var(RELAUNCHED_FROM)
         .ok()
         .and_then(|h| h.parse::<usize>().ok())
     else {
-        return;
+        return false;
     };
     // SAFETY: removing our own variable before any other thread reads it.
     unsafe { std::env::remove_var(RELAUNCHED_FROM) };
@@ -456,6 +590,7 @@ pub fn wait_for_previous() {
         WaitForSingleObject(handle, 30_000);
         CloseHandle(handle);
     }
+    true
 }
 
 fn end() {
@@ -595,5 +730,22 @@ mod wndproc_tests {
 
         // SAFETY: unregistering our test class after its window is destroyed.
         unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
+    }
+
+    #[test]
+    fn single_instance_mutex_blocks_second_acquisition_until_dropped() {
+        let name: Vec<u16> = format!("Local\\LarpTestMutex_{}\0", std::process::id())
+            .encode_utf16()
+            .collect();
+        let first = try_acquire_named_mutex(&name)
+            .expect("first create should succeed")
+            .expect("first lock must acquire");
+        let second = try_acquire_named_mutex(&name).expect("second create should succeed");
+        assert!(second.is_none(), "second acquisition while held must return None");
+        drop(first);
+        let third = try_acquire_named_mutex(&name)
+            .expect("third create should succeed")
+            .expect("lock must be re-acquirable after drop");
+        drop(third);
     }
 }

@@ -2856,7 +2856,11 @@ pub fn handle_window_message(
             false
         }
         wm::WM_LBUTTONDOWN => {
-            if menu_open || REBIND_CAPTURING.load(Ordering::Relaxed) {
+            if REBIND_CAPTURING.load(Ordering::Relaxed) {
+                REBIND_MOUSE_VK.store(0x01, Ordering::Relaxed);
+                return true;
+            }
+            if menu_open {
                 return false;
             }
             // While the title reads the cursor (`LARP_MENU_CURSOR`) or has a
@@ -2879,6 +2883,10 @@ pub fn handle_window_message(
             false
         }
         wm::WM_RBUTTONDOWN => {
+            if REBIND_CAPTURING.load(Ordering::Relaxed) {
+                REBIND_MOUSE_VK.store(0x02, Ordering::Relaxed);
+                return true;
+            }
             if owns_capture(target) {
                 MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
             }
@@ -2938,6 +2946,15 @@ pub fn handle_window_message(
             false
         }
         wm::WM_MOUSEWHEEL => {
+            if REBIND_CAPTURING.load(Ordering::Relaxed) {
+                let delta = ((wparam >> 16) as u16) as i16;
+                if delta > 0 {
+                    REBIND_MOUSE_VK.store(0xFE, Ordering::Relaxed);
+                } else if delta < 0 {
+                    REBIND_MOUSE_VK.store(0xFF, Ordering::Relaxed);
+                }
+                return true;
+            }
             if owns_capture(target) {
                 let delta = ((wparam >> 16) as u16) as i16;
                 let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
