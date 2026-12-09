@@ -5,7 +5,7 @@
     "pt"
   ],
   "messages": {
-    "advisor.nv_heap_fix": "[advisor] Corrija uma vez em um PowerShell de Administrador: larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_fix": "[advisor] Corrija uma vez em um PowerShell de Administrador: {0}",
     "advisor.nv_heap_warn": "[advisor] O heap de shaders da NVIDIA está no padrão de 512 MiB (pode causar falhas 0x887A0005 de perda de dispositivo).",
     "advisor.ram_below_rated": "[advisor] A RAM de desktop está operando a {0} MT/s (especificada para {1} MT/s — XMP/EXPO parece estar desativado na BIOS).",
     "controls.about.keyboard_driving": "Quando ativado, W/S controlam o acelerador e o freio em carros, barcos e motos. Requer reiniciar o jogo.",
@@ -210,8 +210,8 @@
     "look.start.fg_backend.label": "Ritmo da geração de quadros",
     "look.start.fixed": "Definido pelo ambiente ou pela linha de comando: não é alterado aqui.",
     "look.start.fixed_by": "Definido por {0}: a escolha do menu não é usada.",
-    "look.start.graphics_preset.about": "Aplica um preset gráfico completo e reversível (Ultra baixo a Ultra) ajustando escala do upscaler, texturas, iluminação, sombras, reflexos, água, volumétricos e detalhes do mundo. Mantém resolução, trava de FPS e frame generation intactos.",
-    "look.start.graphics_preset.label": "Preset gráfico",
+    "look.start.graphics_preset.about": "Aplica um perfil gráfico reversível: upscaling Ultra Performance e texturas dois níveis abaixo. Resolução, geração de quadros, limites de memória e outras configurações permanecem inalterados. Pressione A para aplicar ou restaurar os valores anteriores.",
+    "look.start.graphics_preset.label": "Perfil de desempenho",
     "look.start.group_lighting.about": "Ajusta toda a iluminação de uma vez (iluminação geral, iluminação global, transmissão alfa, subsurface, ciclo do dia, luz volumétrica/da água e lens flares).",
     "look.start.group_lighting.label": "Grupo: Iluminação",
     "look.start.group_reflections.about": "Ajusta todos os reflexos de uma vez (qualidade de reflexos, espelhos, amostras SSRO, SSR na água e resolução do reflexo).",

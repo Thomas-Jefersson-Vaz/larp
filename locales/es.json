@@ -7,7 +7,7 @@
     "es-419"
   ],
   "messages": {
-    "advisor.nv_heap_fix": "[asesor] Arréglalo una vez desde un PowerShell de administrador: larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_fix": "[asesor] Arréglalo una vez desde un PowerShell de administrador: {0}",
     "advisor.nv_heap_warn": "[asesor] La memoria de shaders de NVIDIA está en 512 MiB por defecto (puede causar cierres 0x887A0005 Device Lost).",
     "advisor.ram_below_rated": "[asesor] La RAM funciona a {0} MT/s (su valor es {1} MT/s; XMP/EXPO parece desactivado en la BIOS).",
     "controls.about.keyboard_driving": "Al activarla, W/S controlan el acelerador y el freno en coches, barcos y motos. Requiere reiniciar el juego.",
@@ -212,8 +212,8 @@
     "look.start.fg_backend.label": "Reparto de la generación de fotogramas",
     "look.start.fixed": "Fijado por el entorno o la línea de órdenes: aquí no se cambia.",
     "look.start.fixed_by": "Fijado por {0}: no se usa la elección del menú.",
-    "look.start.graphics_preset.about": "Aplica un preajuste gráfico completo y reversible (Ultra bajo a Ultra) en escala de reescalado, texturas, iluminación, sombras, reflejos, agua, volumétricos y detalles del mundo.",
-    "look.start.graphics_preset.label": "Preajuste gráfico",
+    "look.start.graphics_preset.about": "Aplica un perfil gráfico reversible: escalado Ultra Performance y texturas dos niveles más bajas. No cambia la resolución, la generación de fotogramas, los presupuestos de memoria ni otros ajustes. Pulsa A para aplicar o restaurar los valores anteriores.",
+    "look.start.graphics_preset.label": "Perfil de rendimiento",
     "look.start.group_lighting.about": "Ajusta todas las opciones de iluminación a la vez.",
     "look.start.group_lighting.label": "Grupo: Iluminación",
     "look.start.group_reflections.about": "Ajusta todas las opciones de reflejos y espejos a la vez.",
