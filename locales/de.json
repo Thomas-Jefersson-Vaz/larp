@@ -1,20 +1,14 @@
 {
     "tag": "de",
     "name": "Deutsch",
-    "aliases": [
-        "de-DE",
-        "de-AT",
-        "de-CH",
-        "de-LI",
-        "de-LU"
-    ],
+    "aliases": ["de-DE", "de-AT", "de-CH", "de-LI", "de-LU"],
     "messages": {
         "advisor.nv_heap_fix": "[advisor] Einmalig in einer Administrator-PowerShell beheben: {0}",
         "advisor.nv_heap_warn": "[advisor] Der NVIDIA-Shader-Heap steht auf Standard 512 MiB (kann 0x887A0005 Device-Lost-Abstürze auslösen).",
         "advisor.ram_below_rated": "[advisor] Desktop-RAM läuft mit {0} MT/s (Nennwert {1} MT/s — XMP/EXPO ist im BIOS offenbar aus).",
-        "controls.about.keyboard_driving": "Wenn aktiviert, steuern W/S Gas und Bremse in Autos, Booten und Motorrädern. Ein Neustart des Spiels ist erforderlich.",
+        "controls.about.keyboard_driving": "Wenn aktiviert, steuern W/S Gas und Bremse in Autos, Booten und Motorrädern.",
         "controls.keyboard_driving.label": "Tastatursteuerung",
-        "controls.saved.keyboard_driving": "Tastatursteuerung -> {0} (in {1} gespeichert; Neustart erforderlich).",
+        "controls.saved.keyboard_driving": "Tastatursteuerung -> {0} (in {1} gespeichert).",
         "keymap_page.already_used_by": "wird bereits verwendet von",
         "keymap_page.answer_on_screen": "auf dem Bildschirm antworten",
         "keymap_page.backspace_default": "Rücktaste: Standard",
@@ -226,7 +220,7 @@
         "look.section.water": "Wasser",
         "look.section.weather": "Wetter",
         "look.section.world": "Welt, Geometrie und Partikel",
-       "look.see.about": "Wie viel vom Spiel durch den Menühintergrund zu sehen ist. Text und Bedienelemente bleiben deckend.",
+        "look.see.about": "Wie viel vom Spiel durch den Menühintergrund zu sehen ist. Text und Bedienelemente bleiben deckend.",
         "look.see.label": "Transparenz des Menühintergrunds",
         "look.share.effect": "Die meisten Einstellungen gelten sofort; was auf den nächsten Start wartet, nennt die Meldung nach dem Import.",
         "look.share.export.about": "Schreibt alle F10-Einstellungen in {0} neben settings.ini und zeigt die Datei im Explorer, zum Teilen. Ordner, Pfade und alles, was nur zu diesem PC gehört, fehlen darin.",
@@ -689,6 +683,10 @@
         "status.taken_next_start": "Wird beim nächsten Start übernommen.",
         "status.texture_drop_inactive": "nicht aktiv: Stufenwahl des Titels in diesem Build nicht ersetzt",
         "status.upscaler_missing": "{0} nicht verfügbar: {1}.",
-        "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels."
+        "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels.",
+        "menu.choice.custom": "benutzerdefiniert",
+        "menu.choice.special": "spezial",
+        "setting.start_reason.hud_reset": "der experimentelle HUD-Frame-Reset ist nicht verfügbar",
+        "setting.start_reason.upload_buffers": "GPU-Upload-Buffer des Hosts werden einmal bei der Geräteinitialisierung gewählt"
     }
 }

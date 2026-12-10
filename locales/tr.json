@@ -1,17 +1,14 @@
 {
     "tag": "tr",
     "name": "Türkçe",
-    "aliases": [
-        "tr-TR",
-        "tr-CY"
-    ],
+    "aliases": ["tr-TR", "tr-CY"],
     "messages": {
         "advisor.nv_heap_fix": "[advisor] Yönetici PowerShell'de bir kez düzeltin: {0}",
         "advisor.nv_heap_warn": "[advisor] NVIDIA shader yığını varsayılan 512 MiB (0x887A0005 Device Lost çökmelerine yol açabilir).",
         "advisor.ram_below_rated": "[advisor] Masaüstü RAM {0} MT/s hızında çalışıyor (nominal {1} MT/s — BIOS'ta XMP/EXPO kapalı görünüyor).",
-        "controls.about.keyboard_driving": "Açıkken W/S otomobil, tekne ve motosikletlerde gazı ve freni kontrol eder. Oyunu yeniden başlatmak gerekir.",
+        "controls.about.keyboard_driving": "Açıkken W/S otomobil, tekne ve motosikletlerde gazı ve freni kontrol eder.",
         "controls.keyboard_driving.label": "Klavye ile sürüş",
-        "controls.saved.keyboard_driving": "Klavye ile sürüş -> {0} ({1} dosyasına kaydedildi; yeniden başlatma gerekli).",
+        "controls.saved.keyboard_driving": "Klavye ile sürüş -> {0} ({1} dosyasına kaydedildi).",
         "keymap_page.already_used_by": "zaten şurada kullanılıyor:",
         "keymap_page.answer_on_screen": "ekranda yanıtlayın",
         "keymap_page.backspace_default": "Geri: varsayılan",
@@ -686,6 +683,10 @@
         "recommend.why.tex_1": "One level down takes about three quarters off the nearest textures' memory, so an 8 GB card does not fill over a long session.",
         "recommend.why.tex_2": "A card with 6 GB or less fills quickly: two levels down keeps the textures in its memory.",
         "setting.weather_fix.about": "Deneysel: oyunun takılı kalan hava durumunu düzeltir: süresi dolmuş hava beklemeleri, betiklerin geride bıraktığı hava kilitleri ve ulaşılan hikâye bölümünün mevsimi. Hava yine yavaş, oyunun kendi takvimine göre değişir. Yalnızca oyun sürümü 1.0.2.1.",
-        "setting.weather_fix.label": "Hava durumu düzeltmesi"
+        "setting.weather_fix.label": "Hava durumu düzeltmesi",
+        "menu.choice.custom": "özel",
+        "menu.choice.special": "ekstra",
+        "setting.start_reason.hud_reset": "deneysel HUD kare sıfırlaması kullanılamıyor",
+        "setting.start_reason.upload_buffers": "ana bilgisayar GPU yükleme tamponları aygıt başlatılışında bir kez seçilir"
     }
 }

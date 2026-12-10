@@ -1,19 +1,14 @@
 {
     "tag": "ru",
     "name": "Русский",
-    "aliases": [
-        "ru-RU",
-        "ru-BY",
-        "ru-KZ",
-        "ru-UA"
-    ],
+    "aliases": ["ru-RU", "ru-BY", "ru-KZ", "ru-UA"],
     "messages": {
         "advisor.nv_heap_fix": "[советник] Исправьте 1 раз в PowerShell от администратора: {0}",
         "advisor.nv_heap_warn": "[советник] Shader heap NVIDIA стоит на 512 МиБ по умолчанию (может вызвать вылет 0x887A0005 Device Lost).",
         "advisor.ram_below_rated": "[советник] ОЗУ работает на {0} МТ/с (номинал {1} МТ/с — похоже, в BIOS выключен XMP/EXPO).",
-        "controls.about.keyboard_driving": "Если включено, W/S управляют газом и тормозом в машинах, лодках и мотоциклах. Требуется перезапуск игры.",
+        "controls.about.keyboard_driving": "Если включено, W/S управляют газом и тормозом в машинах, лодках и мотоциклах.",
         "controls.keyboard_driving.label": "Вождение с клавиатуры",
-        "controls.saved.keyboard_driving": "Вождение с клавиатуры -> {0} (сохранено в {1}; нужен перезапуск).",
+        "controls.saved.keyboard_driving": "Вождение с клавиатуры -> {0} (сохранено в {1}).",
         "keymap_page.already_used_by": "уже используется в",
         "keymap_page.answer_on_screen": "ответьте на экране",
         "keymap_page.backspace_default": "Backspace: по умолчанию",
@@ -688,6 +683,10 @@
         "recommend.why.tex_1": "One level down takes about three quarters off the nearest textures' memory, so an 8 GB card does not fill over a long session.",
         "recommend.why.tex_2": "A card with 6 GB or less fills quickly: two levels down keeps the textures in its memory.",
         "setting.weather_fix.about": "Экспериментально: исправляет застрявшую погоду в игре: истёкшие удержания погоды, блокировки погоды, оставленные скриптами, и время года достигнутой главы сюжета. Погода по-прежнему меняется медленно, по расписанию самой игры. Только версия игры 1.0.2.1.",
-        "setting.weather_fix.label": "Исправление погоды"
+        "setting.weather_fix.label": "Исправление погоды",
+        "menu.choice.custom": "пользовательское",
+        "menu.choice.special": "особое",
+        "setting.start_reason.hud_reset": "экспериментальный сброс кадра HUD недоступен",
+        "setting.start_reason.upload_buffers": "буферы загрузки GPU хоста выбираются 1 раз при инициализации устройства"
     }
 }
