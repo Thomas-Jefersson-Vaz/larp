@@ -1316,6 +1316,27 @@ fn horn_and_interact(a: &Binding, b: &Binding, key: u32) -> bool {
     key == KEY_E && ((a.action == "INPUT_VEH_HORN" && interact(b)) || (b.action == "INPUT_VEH_HORN" && interact(a)))
 }
 
+/// A pad mirror (`mirror`: the key another action of the same pad button
+/// already has) adds no clash of its own: the pad's button already fires
+/// that partner, so `m` beside `other` is only what the partner beside
+/// `other` is, and that pair is accepted. Measured: INPUT_VEH_TRANSITION
+/// (X only) in a mission prompt, R as X's other actions (melee, 0x18D32FBE),
+/// next to INPUT_SHOP_SELL's R in InteractionLockOn as X's own R actions already are.
+fn mirror_follows_partner(list: &[&Binding], m: &Binding, other: &Binding, key: u32) -> bool {
+    if m.origin != "mirror" {
+        return false;
+    }
+    list.iter().any(|p| {
+        p.origin != "mirror"
+            && p.action_hash != m.action_hash
+            && p.action_hash != other.action_hash
+            && p.buttons.iter().any(|x| m.buttons.contains(x))
+            && on_together(m, p)
+            && on_together(p, other)
+            && (apparent(p, other, key).is_some() || horn_and_interact(p, other, key))
+    })
+}
+
 fn conflicts_of(bindings: &[Binding]) -> Vec<Conflict> {
     // By the key as it reaches the mapper (Esc of the game and of the menus
     // differ; a routed key: by its aliases, the unrouted bindings on all).
@@ -1341,6 +1362,8 @@ fn conflicts_of(bindings: &[Binding]) -> Vec<Conflict> {
                     || a.action_hash == b.action_hash
                     || apparent(a, b, physical).is_some()
                     || horn_and_interact(a, b, physical)
+                    || mirror_follows_partner(list, a, b, physical)
+                    || mirror_follows_partner(list, b, a, physical)
                 {
                     continue;
                 }
@@ -1822,6 +1845,31 @@ mod tests {
             "real conflicts in the default table: {:?}",
             real.iter().map(|c| format!("{} {} x {}", c.key, c.first, c.second)).collect::<Vec<_>>()
         );
+    }
+
+    /// INPUT_VEH_TRANSITION (pad X only) drew its prompt in a mission with no
+    /// key behind it (play log of 2026-12-10): it has R, as X's other actions.
+    #[test]
+    fn vehicle_transition_has_the_x_key() {
+        let (bindings, _) = parse_default(DEFAULT_TSV);
+        let b = bindings.iter().find(|b| b.id == "INPUT_VEH_TRANSITION").expect("row");
+        assert_eq!(b.keys[0], parse_key("KEY_R"));
+        assert_eq!(b.origin, "mirror");
+    }
+
+    /// A mirror key beside a key of another pad button is no conflict only when
+    /// a non-mirror action of the mirror's button already shares that key there.
+    #[test]
+    fn mirror_follows_its_partner_only() {
+        let (bindings, _) = parse_default(DEFAULT_TSV);
+        let by = |id: &str| bindings.iter().find(|b| b.id == id).expect(id);
+        let (vt, sell) = (by("INPUT_VEH_TRANSITION"), by("INPUT_SHOP_SELL"));
+        let r = parse_key("KEY_R").unwrap();
+        let on_r: Vec<&Binding> = bindings.iter().filter(|b| b.keys.contains(&Some(r))).collect();
+        assert!(apparent(vt, sell, r).is_none(), "the pair alone is a clash");
+        assert!(mirror_follows_partner(&on_r, vt, sell, r), "X's own R actions already sit beside SHOP_SELL's R");
+        assert!(!mirror_follows_partner(&[vt, sell], vt, sell, r), "no partner, no pass");
+        assert!(!mirror_follows_partner(&on_r, sell, vt, r), "only a mirror follows");
     }
 
     /// `apply`'s count: the bindings whose keys differ from what went into
