@@ -66,7 +66,7 @@ pub(super) enum Item {
     Recommend,
     /// Starts the game again (two presses).
     Restart,
-    /// Keyboard driving (takes effect after a restart).
+    /// Keyboard driving.
     KeyboardDriving,
     /// Search filter row on the `Keybinds` tab.
     KeybindSearch,
@@ -1058,15 +1058,14 @@ fn view(s: &State) -> View {
                 }
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
-                    let pending = on != crate::vehicle::keyboard_driving();
-                    pending_any |= pending;
+                    // (Never pending a restart: it applies at once, or this build does not have it.)
                     empty_row(
                         t("controls.keyboard_driving.label").to_owned(),
                         t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
                         vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
                         Control::Switch(on),
                         false,
-                        pending,
+                        false,
                     )
                 }
                 Item::Text => empty_row(
@@ -1233,9 +1232,13 @@ fn view(s: &State) -> View {
                     | "ds_trigger_strength"
                     | "ds_lightbar"
                     | "haptics_gain"
+                    | "sensitivity"
+                    | "invert_y"
+                    | "wheel_invert"
             ) || o.key.starts_with("panel_")
                 || o.key.starts_with("group_")
                 || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
+                || (o.key == "vehicle_auto_center" && crate::vehicle::auto_center_hook_active())
             {
                 Vec::new()
             } else {

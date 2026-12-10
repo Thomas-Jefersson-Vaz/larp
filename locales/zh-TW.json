@@ -1,19 +1,14 @@
 {
     "tag": "zh-TW",
     "name": "繁體中文",
-    "aliases": [
-        "zh-Hant",
-        "zh-HK",
-        "zh-MO",
-        "zh-CHT"
-    ],
+    "aliases": ["zh-Hant", "zh-HK", "zh-MO", "zh-CHT"],
     "messages": {
         "advisor.nv_heap_fix": "[advisor] 請在系統管理員 PowerShell 中執行一次修復：{0}",
         "advisor.nv_heap_warn": "[advisor] NVIDIA 著色器堆積仍為預設 512 MiB（可能導致 0x887A0005 裝置遺失當機）。",
         "advisor.ram_below_rated": "[advisor] 桌面記憶體目前運行於 {0} MT/s（額定 {1} MT/s，BIOS 中可能未開啟 XMP/EXPO）。",
-        "controls.about.keyboard_driving": "啟用後，W/S 控制汽車、船隻和機車的油門與煞車。需要重新啟動遊戲。",
+        "controls.about.keyboard_driving": "啟用後，W/S 控制汽車、船隻和機車的油門與煞車。",
         "controls.keyboard_driving.label": "鍵盤駕駛",
-        "controls.saved.keyboard_driving": "鍵盤駕駛 -> {0}（已儲存到 {1}；需要重新啟動）。",
+        "controls.saved.keyboard_driving": "鍵盤駕駛 -> {0}（已儲存到 {1}）。",
         "keymap_page.already_used_by": "已被用於",
         "keymap_page.answer_on_screen": "請在畫面上回答",
         "keymap_page.backspace_default": "Backspace：預設",
@@ -692,6 +687,10 @@
         "recommend.why.tex_1": "One level down takes about three quarters off the nearest textures' memory, so an 8 GB card does not fill over a long session.",
         "recommend.why.tex_2": "A card with 6 GB or less fills quickly: two levels down keeps the textures in its memory.",
         "setting.weather_fix.about": "實驗性：修正遊戲中卡住的天氣：已過期的天氣保持、腳本遺留的天氣鎖定，以及已到達劇情章節對應的季節。天氣仍會依遊戲本身的排程緩慢變化。僅限遊戲版本 1.0.2.1。",
-        "setting.weather_fix.label": "天氣修正"
+        "setting.weather_fix.label": "天氣修正",
+        "menu.choice.custom": "自訂",
+        "menu.choice.special": "特殊",
+        "setting.start_reason.hud_reset": "實驗性 HUD 幀重置無法使用",
+        "setting.start_reason.upload_buffers": "主機 GPU 上傳緩衝區在裝置啟動時選定一次"
     }
 }

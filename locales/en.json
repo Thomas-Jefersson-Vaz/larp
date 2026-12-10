@@ -1,17 +1,14 @@
 {
     "tag": "en",
     "name": "English",
-    "aliases": [
-        "en-US",
-        "en-GB"
-    ],
+    "aliases": ["en-US", "en-GB"],
     "messages": {
         "advisor.nv_heap_fix": "[advisor] Fix once from an Administrator PowerShell: {0}",
         "advisor.nv_heap_warn": "[advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).",
         "advisor.ram_below_rated": "[advisor] Desktop RAM is running at {0} MT/s (rated {1} MT/s — XMP/EXPO appears off in BIOS).",
-        "controls.about.keyboard_driving": "When enabled, W/S control throttle and brake in cars, boats and bikes. Requires a game restart.",
+        "controls.about.keyboard_driving": "When enabled, W/S control throttle and brake in cars, boats and bikes.",
         "controls.keyboard_driving.label": "Keyboard driving",
-        "controls.saved.keyboard_driving": "Keyboard driving -> {0} (saved to {1}; restart required).",
+        "controls.saved.keyboard_driving": "Keyboard driving -> {0} (saved to {1}).",
         "keymap_page.already_used_by": "is already used by",
         "keymap_page.answer_on_screen": "answer on screen",
         "keymap_page.backspace_default": "Backspace: default",
@@ -223,7 +220,7 @@
         "look.section.water": "Water",
         "look.section.weather": "Weather",
         "look.section.world": "World, geometry and particles",
-       "look.see.about": "How much of the game shows through the menu's background. The text and the controls stay solid.",
+        "look.see.about": "How much of the game shows through the menu's background. The text and the controls stay solid.",
         "look.see.label": "Menu background transparency",
         "look.share.effect": "Most settings apply at once; the ones that wait for the next start are said after the import.",
         "look.share.export.about": "Writes every F10 setting to {0} beside settings.ini and shows it in Explorer, so you can share it. Folders, paths and anything specific to this PC are left out.",
@@ -690,6 +687,10 @@
         "status.taken_next_start": "Taken at the next start.",
         "status.texture_drop_inactive": "not in effect: the title's band choice is not the layer's on this build",
         "status.upscaler_missing": "{0} not there: {1}.",
-        "status.waits_frame_reset": "Waits for the title's frame reset."
+        "status.waits_frame_reset": "Waits for the title's frame reset.",
+        "menu.choice.custom": "custom",
+        "menu.choice.special": "special",
+        "setting.start_reason.hud_reset": "the experimental HUD frame reset is unavailable",
+        "setting.start_reason.upload_buffers": "host GPU upload buffers are chosen once at device startup"
     }
 }

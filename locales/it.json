@@ -1,17 +1,14 @@
 {
     "tag": "it",
     "name": "Italiano",
-    "aliases": [
-        "it-IT",
-        "it-CH"
-    ],
+    "aliases": ["it-IT", "it-CH"],
     "messages": {
         "advisor.nv_heap_fix": "[advisor] Correggilo una volta da un PowerShell come amministratore: {0}",
         "advisor.nv_heap_warn": "[advisor] La memoria shader di NVIDIA è al valore predefinito di 512 MiB (può causare crash 0x887A0005 Device Lost).",
         "advisor.ram_below_rated": "[advisor] La RAM del desktop funziona a {0} MT/s (nominali {1} MT/s: XMP/EXPO sembra disattivato nel BIOS).",
-        "controls.about.keyboard_driving": "Quando è attivo, W/S controllano acceleratore e freno in auto, barche e moto. Richiede il riavvio del gioco.",
+        "controls.about.keyboard_driving": "Quando è attivo, W/S controllano acceleratore e freno in auto, barche e moto.",
         "controls.keyboard_driving.label": "Guida con la tastiera",
-        "controls.saved.keyboard_driving": "Guida con la tastiera -> {0} (salvato in {1}; riavvio necessario).",
+        "controls.saved.keyboard_driving": "Guida con la tastiera -> {0} (salvato in {1}).",
         "keymap_page.already_used_by": "is already used by",
         "keymap_page.answer_on_screen": "answer on screen",
         "keymap_page.backspace_default": "Backspace: default",
@@ -223,7 +220,7 @@
         "look.section.water": "Acqua",
         "look.section.weather": "Meteo",
         "look.section.world": "Mondo, geometria e particelle",
-       "look.see.about": "Quanto del gioco si vede attraverso lo sfondo del menu. Il testo e i controlli restano pieni.",
+        "look.see.about": "Quanto del gioco si vede attraverso lo sfondo del menu. Il testo e i controlli restano pieni.",
         "look.see.label": "Trasparenza dello sfondo del menu",
         "look.share.effect": "La maggior parte delle impostazioni ha effetto subito; quelle che aspettano il prossimo avvio vengono indicate dopo l'importazione.",
         "look.share.export.about": "Scrive tutte le impostazioni di F10 in {0} accanto a settings.ini e lo mostra in Esplora file, così puoi condividerlo. Cartelle, percorsi e tutto ciò che è specifico di questo PC vengono esclusi.",
@@ -690,6 +687,10 @@
         "status.taken_next_start": "Preso al prossimo avvio.",
         "status.texture_drop_inactive": "non attivo: la scelta della fascia del gioco non è quella del layer in questa versione",
         "status.upscaler_missing": "{0} non presente: {1}.",
-        "status.waits_frame_reset": "Attende il reset dei frame del gioco."
+        "status.waits_frame_reset": "Attende il reset dei frame del gioco.",
+        "menu.choice.custom": "personalizzato",
+        "menu.choice.special": "speciale",
+        "setting.start_reason.hud_reset": "il reset dei frame dell'HUD sperimentale non è disponibile",
+        "setting.start_reason.upload_buffers": "i buffer di upload GPU dell'host vengono scelti una sola volta all'avvio del dispositivo"
     }
 }

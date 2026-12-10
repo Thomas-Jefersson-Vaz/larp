@@ -1,18 +1,14 @@
 {
     "tag": "es",
     "name": "Español",
-    "aliases": [
-        "es-ES",
-        "es-MX",
-        "es-419"
-    ],
+    "aliases": ["es-ES", "es-MX", "es-419"],
     "messages": {
         "advisor.nv_heap_fix": "[asesor] Arréglalo una vez desde un PowerShell de administrador: {0}",
         "advisor.nv_heap_warn": "[asesor] La memoria de shaders de NVIDIA está en 512 MiB por defecto (puede causar cierres 0x887A0005 Device Lost).",
         "advisor.ram_below_rated": "[asesor] La RAM funciona a {0} MT/s (su valor es {1} MT/s; XMP/EXPO parece desactivado en la BIOS).",
-        "controls.about.keyboard_driving": "Al activarla, W/S controlan el acelerador y el freno en coches, barcos y motos. Requiere reiniciar el juego.",
+        "controls.about.keyboard_driving": "Al activarla, W/S controlan el acelerador y el freno en coches, barcos y motos.",
         "controls.keyboard_driving.label": "Conducción con teclado",
-        "controls.saved.keyboard_driving": "Conducción con teclado -> {0} (guardado en {1}; requiere reiniciar).",
+        "controls.saved.keyboard_driving": "Conducción con teclado -> {0} (guardado en {1}).",
         "keymap_page.already_used_by": "ya la usa",
         "keymap_page.answer_on_screen": "responde en pantalla",
         "keymap_page.backspace_default": "Retroceso: predeterminada",
@@ -224,7 +220,7 @@
         "look.section.water": "Agua",
         "look.section.weather": "Clima",
         "look.section.world": "Mundo, geometría y partículas",
-       "look.see.about": "Cuánto del juego se ve a través del fondo del menú. El texto y los controles quedan sólidos.",
+        "look.see.about": "Cuánto del juego se ve a través del fondo del menú. El texto y los controles quedan sólidos.",
         "look.see.label": "Transparencia del fondo del menú",
         "look.share.effect": "La mayoría de los ajustes se aplican al instante; los que esperan al siguiente inicio se indican tras la importación.",
         "look.share.export.about": "Escribe todos los ajustes de F10 en {0}, junto a settings.ini, y lo muestra en el Explorador para compartirlo. Carpetas, rutas y todo lo propio de este PC se dejan fuera.",
@@ -691,6 +687,10 @@
         "status.taken_next_start": "Se aplica en el próximo inicio.",
         "status.texture_drop_inactive": "sin efecto: la elección de banda del juego no es la de la capa en esta versión",
         "status.upscaler_missing": "{0} no está: {1}.",
-        "status.waits_frame_reset": "Espera al reinicio de fotograma del juego."
+        "status.waits_frame_reset": "Espera al reinicio de fotograma del juego.",
+        "menu.choice.custom": "personalizado",
+        "menu.choice.special": "especial",
+        "setting.start_reason.hud_reset": "el reinicio de fotograma del HUD experimental no está disponible",
+        "setting.start_reason.upload_buffers": "los búferes de subida de la GPU del anfitrión se eligen una vez al iniciar el dispositivo"
     }
 }
