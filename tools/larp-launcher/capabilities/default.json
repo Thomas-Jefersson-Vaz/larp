@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "The launcher's own window: core only (its commands are the app's own).",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
