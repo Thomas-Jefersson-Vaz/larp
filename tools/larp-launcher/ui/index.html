@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LARP Launcher</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="logo">L</span>
+      <div>
+        <h1>LARP Launcher</h1>
+        <p id="build-line" class="muted">—</p>
+      </div>
+    </div>
+    <nav>
+      <button class="tab active" data-tab="play">Jogar</button>
+      <button class="tab" data-tab="settings">Configurações</button>
+      <button class="tab" data-tab="updates">Atualizações <span id="update-badge" class="badge hidden">novo</span></button>
+      <button class="tab" data-tab="log">Log</button>
+    </nav>
+  </header>
+
+  <main>
+    <section id="tab-play" class="panel active">
+      <div class="cards">
+        <div class="card">
+          <h2>Pasta Larp</h2>
+          <p id="package-dir" class="path">não escolhida</p>
+          <div class="row">
+            <button id="pick-package">Escolher…</button>
+            <button id="open-package" class="ghost">Abrir</button>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Pasta do jogo</h2>
+          <p id="game-dir" class="path">não escolhida</p>
+          <div class="row">
+            <button id="pick-game">Escolher…</button>
+            <button id="open-game" class="ghost">Abrir</button>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Placa de vídeo</h2>
+          <p id="gpu" class="path">—</p>
+          <p id="channel-note" class="muted"></p>
+        </div>
+      </div>
+
+      <div class="play-box">
+        <div>
+          <p id="play-summary" class="muted"></p>
+          <p id="play-state" class="state">Parado</p>
+        </div>
+        <div class="row">
+          <button id="stop" class="danger hidden">Forçar encerramento</button>
+          <button id="play" class="primary big">Jogar</button>
+        </div>
+      </div>
+      <p id="play-error" class="error hidden"></p>
+    </section>
+
+    <section id="tab-settings" class="panel">
+      <form id="settings-form" class="card wide">
+        <h2>Antes de iniciar</h2>
+        <label class="field">
+          <span>Console que o jogo enxerga</span>
+          <select name="console">
+            <option value="x">Xbox Series X (padrão)</option>
+            <option value="s">Xbox Series S (mais leve)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Quadros por segundo</span>
+          <select name="frame_rate">
+            <option value="60">60</option>
+            <option value="40">40</option>
+            <option value="30">30 (o do jogo)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Orçamento de streaming (MB)</span>
+          <input name="stream_budget" placeholder="default" autocomplete="off">
+          <small>"default" ou um número menor que o do jogo (6236 no Series X, 3977 no Series S), para placas cuja memória enche.</small>
+        </label>
+        <label class="check"><input type="checkbox" name="intro"> Mostrar os vídeos de abertura (o intro.mp4 do LARP e o do jogo)</label>
+        <label class="check"><input type="checkbox" name="hdr"> HDR10 (LARP_HDR)</label>
+        <label class="check"><input type="checkbox" name="mfg"> MFGUnlocker: DLSS FG em RTX série 30 (LARP_MFG_UNLOCKER)</label>
+        <p class="muted">Upscaler, frame generation, Reflex e modo de tela ficam no menu do jogo (F10). Cada mudança é salva na hora e vale no próximo Jogar. Elas vão para options.ini, user.env e launcher.ini da pasta Larp; as outras linhas desses arquivos ficam como estão.</p>
+        <div class="row">
+          <button type="submit" class="primary">Salvar</button>
+          <span id="settings-saved" class="ok hidden">Salvo.</span>
+        </div>
+        <p id="settings-error" class="error hidden"></p>
+      </form>
+    </section>
+
+    <section id="tab-updates" class="panel">
+      <div class="card wide">
+        <div class="row between">
+          <div>
+            <h2>Versão instalada</h2>
+            <p id="installed" class="path">—</p>
+          </div>
+          <button id="check">Procurar atualizações</button>
+        </div>
+        <div id="progress" class="progress hidden">
+          <p id="progress-stage"></p>
+          <div class="bar"><div id="progress-fill"></div></div>
+        </div>
+        <p id="update-error" class="error hidden"></p>
+        <p id="update-ok" class="ok hidden"></p>
+      </div>
+      <div id="releases"></div>
+    </section>
+
+    <section id="tab-log" class="panel">
+      <div class="row between">
+        <p id="log-name" class="muted">—</p>
+        <div class="row">
+          <label class="check small"><input type="checkbox" id="log-follow" checked> Acompanhar</label>
+          <button id="open-logs" class="ghost">Abrir pasta de logs</button>
+        </div>
+      </div>
+      <pre id="log"></pre>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
