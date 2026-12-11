@@ -538,10 +538,20 @@ static HAS_OPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
     let mut g = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    let before = g.len();
-    g.extend(ops);
-    if g.len() > before {
-        HAS_OPS.store(true, std::sync::atomic::Ordering::Release);
+    extend_flagged(&mut g, &HAS_OPS, ops);
+}
+
+/// `items` onto `queued` (held under its lock), and `flag` raised when any
+/// came: every way onto [`OPS`] goes through here, so [`take`]'s look at
+/// [`HAS_OPS`] never misses ops queued with no other op behind them (a
+/// loaded texture's upload or a handle's exchange while nothing else
+/// queues, as in a paused game's menu: never sent, the texture shown
+/// unwritten and its upload memory held).
+fn extend_flagged<T>(queued: &mut Vec<T>, flag: &std::sync::atomic::AtomicBool, items: impl IntoIterator<Item = T>) {
+    let before = queued.len();
+    queued.extend(items);
+    if queued.len() > before {
+        flag.store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1556,7 +1566,7 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-    queued.extend(ops);
+    extend_flagged(&mut queued, &HAS_OPS, ops);
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -1791,6 +1801,23 @@ fn kept_cap() -> Option<u64> {
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     let mb: u64 = value?.trim().parse().ok()?;
     Some(mb.min(1 << 20) << 20)
+}
+
+#[cfg(test)]
+mod queue_flag_tests {
+    use super::extend_flagged;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn ops_queued_raise_the_flag_and_nothing_queued_leaves_it() {
+        let flag = AtomicBool::new(false);
+        let mut queued: Vec<u32> = Vec::new();
+        extend_flagged(&mut queued, &flag, []);
+        assert!(!flag.load(Ordering::Acquire), "nothing queued: no drain needed");
+        extend_flagged(&mut queued, &flag, [7, 8]);
+        assert!(flag.load(Ordering::Acquire), "ops queued with nothing else behind them must be taken");
+        assert_eq!(queued, [7, 8]);
+    }
 }
 
 #[cfg(test)]
@@ -2044,7 +2071,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             *h = handle;
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
-            queued.extend(ops);
+            extend_flagged(&mut queued, &HAS_OPS, ops);
         }
         handle
     });
