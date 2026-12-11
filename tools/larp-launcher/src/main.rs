@@ -755,6 +755,8 @@ fn run_update(pkg: &Path, tag: &str, set: &dyn Fn(&dyn Fn(&mut Progress))) -> Re
         fs::copy(&exe, pkg.join("bin").join("larp.exe.before-update.bak"))
             .map_err(|e| format!("Backup do larp.exe falhou: {e}"))?;
     }
+    // The launcher itself may be in the zip (Larp\larp-launcher.exe) and running from that very path.
+    let me = std::env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok());
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
         set(&|p| p.done = i as u64 + 1);
@@ -780,13 +782,41 @@ fn run_update(pkg: &Path, tag: &str, set: &dyn Fn(&dyn Fn(&mut Progress))) -> Re
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
-        let mut out = File::create(&target).map_err(|e| format!("{}: {e}", target.display()))?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| format!("{}: {e}", target.display()))?;
+        let aside = move_aside_if_self(&target, me.as_deref())?;
+        let written = File::create(&target).and_then(|mut out| std::io::copy(&mut entry, &mut out));
+        if let Err(e) = written {
+            if let Some(old) = aside {
+                let _ = fs::remove_file(&target);
+                let _ = fs::rename(&old, &target);
+            }
+            return Err(format!("{}: {e}", target.display()));
+        }
     }
     drop(zip);
     let _ = fs::remove_file(&zip_path);
     let _ = fs::remove_dir(&work);
     Ok(())
+}
+
+/// `<exe>.old`: where a running launcher's own exe goes while an update writes the new one.
+fn old_exe(exe: &Path) -> PathBuf {
+    let mut s = exe.as_os_str().to_owned();
+    s.push(".old");
+    PathBuf::from(s)
+}
+
+/// Windows refuses to overwrite a running exe but lets it be renamed: when `target` is the launcher
+/// itself (`me`, canonical), it moves to `<target>.old` (removed at the next start) and `Some(old)`
+/// says where, so a failed write can put it back. Any other file: `None`, nothing moves.
+fn move_aside_if_self(target: &Path, me: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let (Some(me), Ok(t)) = (me, fs::canonicalize(target)) else { return Ok(None) };
+    if t != me {
+        return Ok(None);
+    }
+    let old = old_exe(target);
+    let _ = fs::remove_file(&old);
+    fs::rename(target, &old).map_err(|e| format!("{}: {e}", target.display()))?;
+    Ok(Some(old))
 }
 
 #[tauri::command]
@@ -800,6 +830,10 @@ fn open_url(url: String) -> Result<(), String> {
 }
 
 fn main() {
+    // What an update moved aside last time (see `move_aside_if_self`); still in use: it stays for now.
+    if let Ok(me) = std::env::current_exe() {
+        let _ = fs::remove_file(old_exe(&me));
+    }
     // The adapter query starts now, so the first state is quick.
     std::thread::spawn(|| {
         gpu_names();
@@ -873,6 +907,27 @@ mod tests {
         assert_eq!(installed_tag("local test build").as_deref(), None);
         assert_eq!(tag_channel("v1.3.1-amd-rc.4-kbm"), "amd");
         assert_eq!(tag_channel("v1.3.1-rc.4-kbm"), "nvidia");
+    }
+
+    #[test]
+    fn only_the_running_exe_moves_aside() {
+        let dir = std::env::temp_dir().join(format!("larp-launcher-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (me, other) = (dir.join("larp-launcher.exe"), dir.join("options.ini"));
+        fs::write(&me, b"old launcher").unwrap();
+        fs::write(&other, b"x").unwrap();
+        let canon = fs::canonicalize(&me).unwrap();
+        assert_eq!(move_aside_if_self(&other, Some(&canon)).unwrap(), None);
+        assert_eq!(move_aside_if_self(&dir.join("missing.exe"), Some(&canon)).unwrap(), None);
+        assert_eq!(move_aside_if_self(&me, None).unwrap(), None);
+        assert!(other.is_file() && me.is_file());
+        fs::write(old_exe(&me), b"from an earlier update").unwrap();
+        let old = move_aside_if_self(&me, Some(&canon)).unwrap();
+        assert_eq!(old.as_deref(), Some(old_exe(&me).as_path()));
+        assert!(!me.exists());
+        assert_eq!(fs::read(old_exe(&me)).unwrap(), b"old launcher");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
