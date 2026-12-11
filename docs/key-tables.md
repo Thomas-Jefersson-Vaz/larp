@@ -33,7 +33,7 @@ default key. 16 positional columns:
 | 11 | pad sources | Hashes of the action's named pad sources; rows sharing one are the same pad button |
 | 12, 13 | — | unused, empty |
 | 14 | pad buttons | The digital pad buttons of all the action's sources |
-| 15 | route | Optional. Context hashes (any on) or `!hashes` (none on), or `[KEY:][!]state:armed[;contexts]` (the player's state); the key reaches the action only there (`routes_name_known_contexts` checks the hashes) |
+| 15 | route | Optional. Context hashes (any on) or `!hashes` (none on), either with a leading `=` to keep the key for this action alone while the route holds (unrouted actions of the key are not on its alias), or `[KEY:][!]state:armed[;contexts]` (the player's state); the key reaches the action only there (`routes_name_known_contexts` checks the hashes) |
 | 16 | prompt route | Optional. `KEY:MARKER[@MS]`: the key reaches this action only while its prompt with that marker is on screen |
 
 How the keys were chosen. Column 5 gives the rule, first match wins:

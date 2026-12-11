@@ -56,6 +56,10 @@
 //! contexts on now ([`route_param`]), else the key, and the release goes
 //! where the press went ([`RouteMemory`]). The remapping screen and the
 //! prompts still show the key (`larp_game::prompts::set_key_alias`).
+//! `=hashes` makes the alias EXCLUSIVE (as a prompt route's): the unrouted
+//! slots of the key stay off it, so while the route holds the key does that
+//! action alone (the claw machine's up arrow raises the arm, not also the
+//! vehicle interaction that is on beside it).
 //!
 //! Routes by prompt ("F starts the door's lockpick, F enters the
 //! car"): column 16 (route by prompt) = `KEY:MARKER` gives the binding's slot of
@@ -148,6 +152,9 @@ pub struct Route {
     /// A route by the player's state (`crate::playerstate`): its contexts,
     /// when there are any, must hold too.
     pub state: Option<StateRoute>,
+    /// `=hashes`: a context route whose alias is this binding's alone (an
+    /// unrouted binding of the key is not on it).
+    pub exclusive: bool,
 }
 
 /// The state part of a route (column 15 `[KEY:][!]state:NAME[;contexts]`,
@@ -170,15 +177,20 @@ pub struct StateRoute {
 const STATE_NAMES: [(&str, u32); 1] = [("armed", crate::input_state::ARMED)];
 
 impl Route {
-    /// `579FFAC8`, `!579FFAC8`, `A,B` (hashes in hex); a state route (see
-    /// [`StateRoute`]); `None` for empty or malformed.
+    /// `579FFAC8`, `!579FFAC8`, `A,B` (hashes in hex), each exclusive with a
+    /// leading `=`; a state route (see [`StateRoute`], exclusive already);
+    /// `None` for empty or malformed.
     fn parse(text: &str) -> Option<Route> {
         let t = text.trim();
+        let (exclusive, t) = match t.strip_prefix('=') {
+            Some(rest) => (true, rest.trim()),
+            None => (false, t),
+        };
         if t.contains("state:") {
-            return Route::parse_state(t);
+            return if exclusive { None } else { Route::parse_state(t) };
         }
         let (not, contexts) = parse_contexts(t);
-        (!contexts.is_empty()).then_some(Route { not, contexts, prompt: None, state: None })
+        (!contexts.is_empty()).then_some(Route { not, contexts, prompt: None, state: None, exclusive })
     }
 
     /// `[KEY:][!]state:NAME[;[!]HASH,HASH]`.
@@ -204,7 +216,7 @@ impl Route {
             Some(c) => c,
             None => (false, Vec::new()),
         };
-        Some(Route { not: ctx_not, contexts, prompt: None, state: Some(StateRoute { name, bit, not, key }) })
+        Some(Route { not: ctx_not, contexts, prompt: None, state: Some(StateRoute { name, bit, not, key }), exclusive: false })
     }
 
     /// Whether the route holds with these contexts on (none known: none on,
@@ -234,7 +246,7 @@ impl Route {
         let list = self.contexts.iter().map(|c| format!("{c:08X}")).collect::<Vec<_>>().join(",");
         let list = if self.not { format!("!{list}") } else { list };
         let Some(s) = self.state else {
-            return list;
+            return if self.exclusive { format!("={list}") } else { list };
         };
         let key = s.key.map_or_else(String::new, |k| format!("{}:", key_name(k)));
         let not = if s.not { "!" } else { "" };
@@ -501,7 +513,7 @@ fn register_routes(bindings: &[Binding]) {
 }
 
 fn prompt_route_of(action: u32) -> Route {
-    Route { not: false, contexts: Vec::new(), prompt: Some(action), state: None }
+    Route { not: false, contexts: Vec::new(), prompt: Some(action), state: None, exclusive: false }
 }
 
 // ---------------------------------------------------------------------------
@@ -1512,16 +1524,17 @@ fn slot_params(b: &Binding, key: Option<u32>, mouse: bool) -> Vec<u32> {
         return Vec::new();
     }
     let mut out = vec![p];
-    // The context aliases only: a prompt route's alias is its action's alone,
-    // and so is a state route's (it replaces the right button's prompt route,
-    // only the aims armed, only the interaction unarmed). A binding
-    // whose state route names its other key is unrouted on this one.
+    // The shared context aliases only: a prompt route's alias is its action's
+    // alone, and so is a state route's (it replaces the right button's prompt
+    // route, only the aims armed, only the interaction unarmed) and an
+    // exclusive (`=`) context route's. A binding whose state route names its
+    // other key is unrouted on this one.
     let unrouted = b.route.as_ref().is_none_or(|r| key.is_some_and(|k| !r.applies_to(k)));
     if unrouted && p < 0x100 {
         out.extend(
             aliases_of_key(p)
                 .into_iter()
-                .filter(|(_, r)| r.prompt.is_none() && r.state.is_none())
+                .filter(|(_, r)| r.prompt.is_none() && r.state.is_none() && !r.exclusive)
                 .map(|(a, _)| a),
         );
     }
@@ -2175,6 +2188,47 @@ mod tests {
         assert_eq!(memory.param(0x1008, true, &car, &[]), 0x1008);
         assert!(aliases_of_key(MOUSE_RIGHT).iter().all(|(_, r)| r.prompt.is_none()), "no route by prompt left on the button");
         assert!(alias_key(aim) == Some(MOUSE_RIGHT) && alias_key(interact) == Some(MOUSE_RIGHT));
+    }
+
+    /// An exclusive context route (`=`): in the claw machine the up arrow
+    /// raises the arm only. Its alias carries no unrouted binding of the key
+    /// (the vehicle interaction on the d-pad's up, on beside the machine's
+    /// contexts); outside them the arrow goes as itself, to that interaction.
+    #[test]
+    fn exclusive_route_keeps_the_key_for_its_action() {
+        const KEY_UP: u32 = 0x26;
+        const KEY_DOWN: u32 = 0x28;
+        let r = Route::parse("=605DC1DF,72FCE379,BFDDA5BB,CB248967,F4CACE1B").expect("an exclusive context route");
+        assert!(r.exclusive && !r.not && r.state.is_none() && r.prompt.is_none());
+        assert_eq!(r.text(), "=605DC1DF,72FCE379,BFDDA5BB,CB248967,F4CACE1B");
+        assert_eq!(Route::parse(&r.text()).as_ref(), Some(&r));
+        assert!(!Route::parse("605DC1DF,72FCE379,BFDDA5BB,CB248967,F4CACE1B").expect("a plain route").exclusive);
+        assert_eq!(Route::parse("=state:armed"), None, "a state route is exclusive already");
+        assert_eq!(Route::parse("="), None);
+
+        let (bindings, bad) = parse_default(DEFAULT_TSV);
+        assert!(bad.is_empty(), "{bad:?}");
+        register_routes(&bindings);
+        let find = |id: &str| bindings.iter().find(|b| b.id == id).unwrap_or_else(|| panic!("{id} in the table"));
+        const CLAW_CONTEXT: u32 = 0x605d_c1df;
+        for (id, key) in [("0x231477F0:UP", KEY_UP), ("0x231477F0:DOWN", KEY_DOWN)] {
+            let arm = find(id);
+            assert!(arm.route.as_ref().is_some_and(|r| r.exclusive), "{id}");
+            let alias = slot_param(arm, Some(key), true);
+            assert!(is_alias(alias), "{id}: {alias:#x}");
+            assert_eq!(route_param(key, &[IN_VEHICLE, CLAW_CONTEXT], &[]), alias, "{id} in the machine");
+            assert_eq!(route_param(key, &[IN_VEHICLE], &[]), key, "{id} elsewhere");
+            assert_eq!(slot_params(arm, Some(key), true), vec![alias]);
+            let others: Vec<&Binding> =
+                bindings.iter().filter(|b| b.id != id && b.route.is_none() && b.keys.contains(&Some(key))).collect();
+            assert!(!others.is_empty(), "{id}: the key has other actions");
+            for b in others {
+                let params = slot_params(b, Some(key), true);
+                assert!(params.contains(&key) && !params.contains(&alias), "{}: {params:x?}", b.id);
+            }
+        }
+        let lock_on = find("INPUT_INTERACT_LOCKON_VEH");
+        assert!(!slot_params(lock_on, Some(KEY_UP), true).contains(&slot_param(find("0x231477F0:UP"), Some(KEY_UP), true)));
     }
 
     /// The routes of column 15 name only contexts of `crate::inputrules`'
