@@ -642,6 +642,9 @@ pub(crate) fn route_param(key: u32, on: &[u32], prompts: &[(u32, u64)]) -> u32 {
 /// (seen in the log: `?(0x4c3e62d7)` on beside `OnFoot` / `InVehicle`).
 const SCRIPT_WHEEL_CONTEXT: u32 = 0x4c3e_62d7;
 
+/// `InVehicle`: with the script wheel on, the context routes go as on foot.
+const IN_VEHICLE_CONTEXT: u32 = 0x579f_fac8;
+
 static STATE_ROUTE_LINES: AtomicU32 = AtomicU32::new(0);
 const STATE_ROUTE_LINES_MAX: u32 = 40;
 
@@ -714,6 +717,16 @@ pub(crate) fn route_param_with(key: u32, on: &[u32], prompts: &[(u32, u64)], bit
         }
         [] => {}
     }
+    // The wheel is on in the car: its "switch" (`INPUT_SWITCH_CHARACTER`, Q)
+    // is on the off-car alias, so the context routes go as on foot while it
+    // shows (in the car Q would be the vehicle menu's alias, without it).
+    let on_foot_view: Vec<u32>;
+    let on = if script_wheel && on.contains(&IN_VEHICLE_CONTEXT) {
+        on_foot_view = on.iter().copied().filter(|&c| c != IN_VEHICLE_CONTEXT).collect();
+        &on_foot_view[..]
+    } else {
+        on
+    };
     aliases
         .into_iter()
         .find(|(_, r)| r.prompt.is_none() && r.state.is_none() && r.holds(on))
@@ -1962,6 +1975,12 @@ mod tests {
         assert_eq!(route_param(KEY_Q, &[ON_FOOT], &[]), on_foot);
         assert_eq!(route_param(KEY_Q, &[], &[]), on_foot, "contexts not known: not in a vehicle");
         assert_eq!(route_param(KEY_F, &[IN_VEHICLE], &[]), KEY_F);
+        // The character wheel (Alt) is on in the car: Q switches, as on foot.
+        let switch = find("INPUT_SWITCH_CHARACTER");
+        assert_eq!(switch.route.as_ref().map(Route::text).as_deref(), Some("!579FFAC8"));
+        assert_eq!(slot_param(switch, Some(KEY_Q), true), on_foot);
+        assert_eq!(route_param(KEY_Q, &[IN_VEHICLE, SCRIPT_WHEEL_CONTEXT], &[]), on_foot);
+        assert_eq!(route_param(KEY_Q, &[ON_FOOT, SCRIPT_WHEEL_CONTEXT], &[]), on_foot);
         // An unrouted binding of Q (the parachute's brake) is on the key and both aliases.
         if let Some(brake) = bindings.iter().find(|b| b.route.is_none() && b.keys.contains(&Some(KEY_Q))) {
             let params = slot_params(brake, Some(KEY_Q), true);
